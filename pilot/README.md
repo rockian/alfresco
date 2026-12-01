@@ -9,8 +9,19 @@ Le raisonnement complet est dans [`../docs/ADOPTION_GABON.md`](../docs/ADOPTION_
 
 ```bash
 python3 pilot/app.py            # http://localhost:8080
-python3 pilot/test_pilot.py     # 26 vérifications, ~3 s
+python3 pilot/test_pilot.py     # 101 vérifications, ~7 s
 ```
+
+**Se connecter.** Au premier démarrage, un administrateur est créé : `admin` /
+`ChangezMoi2026!` (ou la valeur de `KELI_ADMIN_PASSWORD`). Le jeu de démonstration
+ajoute un agent par échelon, tous avec le mot de passe `Keli2026!` :
+
+| Compte | Rôle | Habilitation | Ce qu'il peut faire |
+|---|---|---|---|
+| `pierre` | lecteur | public | consulter les documents publics |
+| `aline` | rédacteur | interne | déposer, faire circuler |
+| `marie` | viseur | confidentiel | viser, signer, tout consulter |
+| `admin` | administrateur | confidentiel | gérer les comptes, vérifier le journal |
 
 Aucune installation. Pas de `pip install`, pas de docker, pas de base à provisionner.
 Python 3.9+ et sa bibliothèque standard suffisent (SQLite FTS5 est compilé avec Python).
@@ -21,7 +32,10 @@ Python 3.9+ et sa bibliothèque standard suffisent (SQLite FTS5 est compilé ave
 |---|---|
 | Dépôt d'un document + métadonnées administratives | `POST /api/records` |
 | Pièce jointe, empreinte SHA-256, extraction du texte | `POST /api/records/{id}/file` |
-| Recherche française (accents, casse, racines) | `GET /api/search?q=arrivee&hab=interne` |
+| **Session** : connexion, identité, déconnexion | `POST /api/auth/login` · `GET /api/auth/moi` · `POST /api/auth/logout` |
+| **Comptes** (administrateur seul) | `GET` `POST /api/users` |
+| **Vérification du journal** | `GET /api/audit/verifier` |
+| Recherche française (accents, casse, racines) | `GET /api/search?q=arrivee` |
 | Circuit de validation contraint | `POST /api/records/{id}/transitions` |
 | Piste d'audit horodatée | `GET /api/records/{id}/audit` |
 | Synchronisation différentielle (VSAT / 3G) | `GET /api/sync?since=<curseur>` |
@@ -41,9 +55,12 @@ Python 3.9+ et sa bibliothèque standard suffisent (SQLite FTS5 est compilé ave
 
 - démarrage à froid en **~65 ms**, **22,5 Mo** de mémoire résidente ;
 - recherche médiane **1,9 ms** sur 300 documents, p95 **3,0 ms** ;
-- interface complète **16,3 Ko** ;
+- interface complète **30,8 Ko**, écran de connexion compris (24,4 Ko avant) ;
 - synchronisation à vide : **0,1 Ko** transféré ;
-- le noyau **n'ouvre aucune connexion sortante** (contrôle sur les imports du source).
+- le noyau **n'ouvre aucune connexion sortante** (contrôle sur les imports du source) ;
+- **toute requête anonyme est refusée (401)**, tout dépassement de rôle refusé (403) ;
+- le paramètre `hab=` **est ignoré** : l'habilitation vient du compte, pas de l'URL ;
+- une modification ou une suppression dans le journal d'audit est **détectée**.
 
 ## Le parapheur, en détail
 
@@ -146,6 +163,87 @@ fonctionne que sur des images synthétiques.
 | Correction Reed-Solomon (1, 2 et 3 erreurs) | **6/6** à chaque palier |
 | Détection des repères sur image 370×370 | 3 centres, module exact |
 
+## Authentification et traçabilité des acteurs
+
+**Le problème réglé.** Dans la démonstration précédente, n'importe qui pouvait viser un
+document au nom de Jean-Paul Mba : l'identité voyageait dans un champ du formulaire
+(`signer_name`) et dans un en-tête (`X-Actor`). C'était commode pour la démo, et faux dans
+les faits — un journal qui consigne ce que le client veut bien déclarer ne prouve rien.
+
+### Ce qui a changé
+
+| Avant | Maintenant |
+|---|---|
+| `X-Actor: agent.web` | l'acteur est le compte dont la **session** est ouverte |
+| `signer_name` libre dans le formulaire | le nom porté au PDF et au journal est celui du **compte** |
+| `?hab=confidentiel` dans l'URL | l'habilitation vient du **compte**, le paramètre est ignoré |
+| droits vérifiés dans l'interface | droits vérifiés **dans le serveur**, à chaque route |
+| journal inscriptible | journal **enchaîné par empreintes**, modification détectable |
+
+### Deux clés distinctes
+
+Un grade et une habilitation ne sont pas la même chose. Le **rôle** dit ce qu'on peut
+faire : `lecteur` < `rédacteur` < `viseur` < `administrateur`. L'**habilitation** dit ce
+qu'on peut voir : `public` < `interne` < `confidentiel`. Un agent courrier peut déposer
+tous les jours sans jamais lire une note classifiée.
+
+Le cloisonnement s'applique **dans la requête SQL** (`WHERE classification IN (…)`) et sur
+chaque accès direct (`GET /api/records/{id}`, `/file`, `/visas`, `/audit` et les trois PDF
+du parapheur). Un document confidentiel reste invisible et inatteignable par URL directe
+pour un compte public — c'est contrôlé par deux tests distincts.
+
+### Le journal d'audit
+
+Chaque ligne d'audit porte `prev_hash` et `hash = SHA-256(prev_hash ‖ record ‖ action ‖
+acteur ‖ horodatage ‖ détail)`. Modifier une ligne, en insérer ou en supprimer une rompt la
+chaîne **à partir de cette ligne** : `GET /api/audit/verifier` renvoie alors
+`{"valide": false, "rupture_a": <id>, "detail": "…"}` au lieu de `{"valide": true, …}`.
+
+Ce n'est pas une signature cryptographique : un opérateur qui aurait à la fois le code et
+un accès complet à la base peut recalculer toute la chaîne. C'est une **preuve de
+non-altération accidentelle ou opportuniste**, pas une preuve d'horodatage qualifiée. Pour
+aller plus loin, il faut ancrer périodiquement la tête de chaîne hors de la machine
+(ANINF, ou un simple courriel mensuel scellé) — c'est une ligne de code, pas un projet.
+
+### Sessions
+
+Mots de passe hachés en **scrypt** (`n=2¹⁴`, sel aléatoire, ~35 ms par calcul — assez lent
+pour rendre le dictionnaire coûteux, assez rapide pour une connexion). Sessions opaques de
+8 h (`KELI_SESSION_TTL`), stockées **hachées en base** : voler la base ne permet pas de
+rejouer une session. Le jeton circule dans un cookie **`HttpOnly` + `SameSite=Strict`** et
+n'apparaît **jamais** dans le corps d'une réponse — un script injecté ne peut pas le lire.
+
+L'échec de connexion passe par une vérification factice quand le compte n'existe pas :
+mesuré à **28,1 ms** contre **27,9 ms** selon que le compte existe ou non, la page ne sert
+pas d'oracle d'énumération des comptes.
+
+```bash
+curl -c jar -X POST localhost:8080/api/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"marie","password":"Keli2026!"}'
+curl -b jar localhost:8080/api/records
+curl -b jar -X POST localhost:8080/api/audit/verifier   # journal conforme ?
+```
+
+### Le lecteur réseau suit la même règle
+
+WebDAV accepte l'authentification **Basic** (que Windows et macOS savent mémoriser) ou le
+jeton de session. Le compte à l'origine d'un `PUT` est celui qui apparaît dans l'audit :
+`marie` et non `webdav`. Un mot de passe faux reçoit 401, une requête anonyme aussi.
+
+Le compte `scanner` est un compte à part entière, avec son propre mot de passe tiré au
+hasard et jamais affiché : les dépôts du dossier surveillé restent attribués à l'automate,
+donc distinguables de ceux d'un agent.
+
+### La faille qui subsiste, et qu'il faut nommer
+
+Le **retour de liasse papier** reste déclaratif. Quand un scan portant le QR d'un document
+arrive, KELI le rattache et consigne le retour — mais personne ne vérifie *qui* a signé la
+feuille. Cette preuve reste humaine, comme sur papier. La chaîne d'audit dit qu'une liasse
+est revenue à telle heure ; elle ne dit pas que la signature est authentique. C'est
+exactement le périmètre honnête d'un système : le numérique prouve la circulation, pas
+l'identité derrière une encre.
+
 ## Choix de conception, assumés
 
 - **Un seul processus.** Pas de Tomcat, pas de Solr, pas d'ActiveMQ. C'est ce qui rend
@@ -170,11 +268,15 @@ principal pour la liste complète et les raisons.
 
 ## Passer en production
 
-Trois choses manquent avant un déploiement réel :
+Quatre choses manquent avant un déploiement réel :
 
-1. **Authentification** — brancher sur l'annuaire de l'organisation (LDAP/SSO) ; le pilote
-   utilise un acteur déclaratif (`X-Actor`).
-2. **Chiffrement au repos** — SQLCipher ou chiffrement du volume, selon la sensibilité.
-3. **Travailleur OCR** — processus séparé, planifié la nuit, avec file d'attente persistante.
+1. **Annuaire** — remplacer le mot de passe local par LDAP/SSO, et **changer le mot de
+   passe d'amorçage** (`KELI_ADMIN_PASSWORD`) ainsi que celui des comptes de démonstration.
+   Le mécanisme de session est déjà en place ; seule la vérification du mot de passe change
+   de source.
+2. **Ancrage de la tête de chaîne** hors de la machine — sans quoi la détection d'altération
+   protège contre l'accident et la fraude banale, pas contre un administrateur déterminé.
+3. **Chiffrement au repos** — SQLCipher ou chiffrement du volume, selon la sensibilité.
+4. **Travailleur OCR** — processus séparé, planifié la nuit, avec file d'attente persistante.
 
-Aucune de ces trois briques ne remet en cause l'architecture à un seul processus.
+Aucune de ces briques ne remet en cause l'architecture à un seul processus.

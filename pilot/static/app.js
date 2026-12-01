@@ -7,6 +7,9 @@ const NEXT = { recu: 'en_traitement', en_traitement: 'vise', vise: 'signe', sign
 const LABEL = { recu: 'Reçu', en_traitement: 'En traitement', vise: 'Visé',
                 signe: 'Signé', archive: 'Archivé', rejete: 'Rejeté' };
 
+/* ── Session : l'identité vient du serveur, pas du client ── */
+initialiserSession().then((u) => { appliquerDroits(u); }).catch(() => {});
+
 /* ── Onglets ─────────────────────────────────────────────── */
 document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => {
   document.querySelectorAll('.tab').forEach((x) => x.classList.remove('active'));
@@ -19,7 +22,8 @@ document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () 
 }));
 
 const api = async (path, opts = {}) => {
-  const r = await fetch(path, opts);
+  const r = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts));
+  if (r.status === 401 && !path.startsWith('/api/auth/')) { afficherConnexion(); }
   const ct = r.headers.get('content-type') || '';
   if (!r.ok) {
     let m = r.status + ' ' + r.statusText;
@@ -88,7 +92,7 @@ $('#depot-form').addEventListener('submit', async (ev) => {
     title: f.title.value, reference: f.reference.value || null,
     doc_type: f.doc_type.value, correspondent: f.correspondent.value || null,
     doc_date: f.doc_date.value || null, classification: f.classification.value,
-    body: f.body.value || null, actor: 'agent.web',
+    body: f.body.value || null,
   };
   try {
     const rec = await api('/api/records', {
@@ -100,7 +104,7 @@ $('#depot-form').addEventListener('submit', async (ev) => {
       const buf = await file.arrayBuffer();
       await api('/api/records/' + rec.id + '/file', {
         method: 'POST',
-        headers: { 'X-Filename': encodeURIComponent(file.name), 'X-Actor': 'agent.web' },
+        headers: { 'X-Filename': encodeURIComponent(file.name) },
         body: buf,
       });
     }
@@ -135,7 +139,7 @@ async function loadDashboard() {
       try {
         await api('/api/records/' + b.dataset.id + '/transitions', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ vers: b.dataset.to, actor: 'agent.web' }),
+          body: JSON.stringify({ vers: b.dataset.to }),
         });
         loadDashboard();
       } catch (e) { alert(e.message); }
@@ -223,12 +227,10 @@ $('#p-visa-btn').addEventListener('click', async () => {
   if (!P_SELECTED) { msg.className = 'msg err'; msg.textContent = 'Choisissez d\'abord un document ci-dessous.'; return; }
   const body = {
     role: $('#p-role').value,
-    signer_name: $('#p-name').value.trim(),
-    signer_title: $('#p-title').value.trim() || null,
+    signer_name: $('#p-name') ? $('#p-name').value.trim() : undefined,
+    signer_title: $('#p-title') ? $('#p-title').value.trim() || null : null,
     type_visa: $('#p-type').value,
-    actor: 'agent.web',
   };
-  if (!body.signer_name) { msg.className = 'msg err'; msg.textContent = 'Le nom est obligatoire.'; return; }
   msg.textContent = 'Apposition…';
   try {
     const v = await api('/api/records/' + P_SELECTED + '/visas', {

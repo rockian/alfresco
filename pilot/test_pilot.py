@@ -60,17 +60,51 @@ def free_port():
     return p
 
 
-def http(port, path, method="GET", data=None, headers=None):
+SESSIONS = {}     # rôle -> jeton de session (cookie HttpOnly côté navigateur)
+AUTH_DAV = {}     # en-tête Basic du lecteur réseau, rempli au démarrage
+
+
+def se_connecter(port, username, password):
+    """Ouvre une session et renvoie le jeton lu dans Set-Cookie.
+
+    C'est exactement ce que fait un navigateur : le corps de la réponse ne
+    contient pas le jeton (protection contre l'injection de script).
+    """
+    st, body, cookie, cookie = http(port, "/api/auth/login", method="POST",
+                            data=json.dumps({"username": username,
+                                             "password": password}).encode(),
+                            headers={"Content-Type": "application/json"},
+                            session="")
+    if st != 200:
+        raise RuntimeError(f"connexion {username} refusée ({st}) : {body[:120]}")
+    jeton = None
+    for part in (cookie or "").split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == "keli_session" and v:
+            jeton = v
+    if not jeton:
+        raise RuntimeError(f"aucun cookie de session renvoyé : {cookie!r}")
+    return jeton
+
+
+def http(port, path, method="GET", data=None, headers=None, session=None):
     url = f"http://127.0.0.1:{port}{path}"
-    req = urllib.request.Request(url, method=method, data=data, headers=headers or {})
+    h = dict(headers or {})
+    jeton = session if session is not None else SESSIONS.get("admin")
+    if jeton:
+        h.setdefault("Authorization", "Bearer " + jeton)
+    req = urllib.request.Request(url, method=method, data=data, headers=h)
     t0 = time.perf_counter()
+    set_cookie = ""
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             body = r.read()
             status = r.status
+            set_cookie = r.headers.get("Set-Cookie") or ""
     except urllib.error.HTTPError as e:
         body, status = e.read(), e.code
-    return status, body, (time.perf_counter() - t0) * 1000
+        set_cookie = e.headers.get("Set-Cookie") or ""
+    return status, body, (time.perf_counter() - t0) * 1000, set_cookie
 
 
 def main():
@@ -85,7 +119,7 @@ def main():
     ready_ms = None
     for _ in range(200):
         try:
-            st, _, _ = http(port, "/api/health")
+            st, _, _, cookie = http(port, "/api/health")
             if st == 200:
                 ready_ms = (time.perf_counter() - t0) * 1000
                 break
@@ -94,6 +128,61 @@ def main():
         time.sleep(0.02)
     check("le service démarre et répond", ready_ms is not None, f"{ready_ms or 0:.0f} ms")
 
+    print("\n=== AUTHENTIFICATION ===")
+    for role in ("admin", "marie", "aline", "pierre"):
+        mdp = "ChangezMoi2026!" if role == "admin" else "Keli2026!"
+        SESSIONS[role] = se_connecter(port, role, mdp)
+    check("les quatre échelons peuvent ouvrir une session", len(SESSIONS) == 4)
+    import base64 as _b64
+    AUTH_DAV["Authorization"] = "Basic " + _b64.b64encode(b"marie:Keli2026!").decode()
+
+    for chemin in ["/api/records", "/api/search?q=securite", "/api/stats",
+                   "/api/records/1", "/api/records/1/audit", "/api/arborescence",
+                   "/api/parapheur/a-traiter"]:
+        st, _, _, cookie = http(port, chemin, session="")
+        check(f"anonyme → {chemin} : 401", st == 401, f"HTTP {st}")
+
+    for user, mdp, attendu in [("marie", "faux", 401), ("inconnu", "Keli2026!", 401)]:
+        st, _, _, cookie = http(port, "/api/auth/login", method="POST",
+                        data=json.dumps({"username": user, "password": mdp}).encode(),
+                        headers={"Content-Type": "application/json"}, session="")
+        check(f"connexion refusée : {user}/{mdp} → 401", st == attendu, f"HTTP {st}")
+
+    st, body, _, cookie = http(port, "/api/auth/moi")
+    moi = json.loads(body)["utilisateur"]
+    check("la session identifie l'agent", moi["username"] == "admin",
+          f"{moi['username']} / {moi['role']}")
+    check("le mot de passe n'est jamais renvoyé", "password" not in body.decode().lower())
+    check("le jeton ne figure pas dans le corps de la réponse (anti-XSS)",
+          b"keli_session" not in body and SESSIONS["admin"].encode() not in body)
+    st, body, ms, cookie = http(port, "/api/auth/login", method="POST",
+                            data=json.dumps({"username": "marie",
+                                             "password": "Keli2026!"}).encode(),
+                            headers={"Content-Type": "application/json"}, session="")
+    check("le cookie de session est HttpOnly et SameSite=Strict",
+          "httponly" in cookie.lower() and "samesite=strict" in cookie.lower(), cookie[:64])
+
+    print("\n=== DROITS PAR ÉCHELON (refus serveur) ===")
+    st, _, _, cookie = http(port, "/api/records", method="POST",
+                    data=json.dumps({"title": "tentative lecteur"}).encode(),
+                    headers={"Content-Type": "application/json"}, session=SESSIONS["pierre"])
+    check("un lecteur ne peut pas déposer (403)", st == 403, f"HTTP {st}")
+    st, _, _, cookie = http(port, "/api/records", method="POST",
+                    data=json.dumps({"title": "tentative rédacteur", "body": "x"}).encode(),
+                    headers={"Content-Type": "application/json"}, session=SESSIONS["aline"])
+    check("un rédacteur peut déposer (201)", st == 201, f"HTTP {st}")
+    st, _, _, cookie = http(port, "/api/records/1/visas", method="POST",
+                    data=json.dumps({"role": "viseur"}).encode(),
+                    headers={"Content-Type": "application/json"}, session=SESSIONS["aline"])
+    check("un rédacteur ne peut pas viser (403)", st == 403, f"HTTP {st}")
+    st, _, _, cookie = http(port, "/api/stats", session=SESSIONS["marie"])
+    check("un viseur n'accède pas à l'administration (403)", st == 403, f"HTTP {st}")
+    st, _, _, cookie = http(port, "/api/users", method="POST",
+                    data=json.dumps({"username": "fantome", "password": "Xx2026!aa",
+                                     "role": "administrateur"}).encode(),
+                    headers={"Content-Type": "application/json"}, session=SESSIONS["marie"])
+    check("un viseur ne peut pas créer de compte (403)", st == 403, f"HTTP {st}")
+
     try:
         print("\n=== RECHERCHE FRANÇAISE (accents / casse) ===")
         # La correspondance peut porter sur l'objet OU la référence : on teste les deux.
@@ -101,7 +190,7 @@ def main():
                           ("arriver", "arriv"), ("ogooue", "ogoou"),
                           ("rentree", "rentr"), ("securite", "securit"),
                           ("circuit", None)]:
-            st, body, ms = http(port, "/api/search?q=" + urllib.parse.quote(q))
+            st, body, ms, cookie = http(port, "/api/search?q=" + urllib.parse.quote(q))
             res = json.loads(body).get("resultats", [])
             hay = keli.strip_accents(" ".join(
                 (r["title"] + " " + (r["reference"] or "") + " " +
@@ -109,72 +198,177 @@ def main():
             ok = (expect in hay) if expect else True
             check(f"« {q} » → {len(res)} résultat(s) en {ms:.1f} ms", ok and st == 200)
 
-        print("\n=== CLOISONNEMENT DES HABILITATIONS ===")
-        st, body, _ = http(port, "/api/search?q=securite&hab=public")
+        print("\n=== CLOISONNEMENT DES HABILITATIONS (imposé par le serveur) ===")
+        st, body, _, cookie = http(port, "/api/search?q=securite", session=SESSIONS["pierre"])
         pub = json.loads(body)["resultats"]
-        st, body, _ = http(port, "/api/search?q=securite&hab=confidentiel")
+        st, body, _, cookie = http(port, "/api/search?q=securite&hab=confidentiel",
+                           session=SESSIONS["pierre"])
+        forge = json.loads(body)
+        check("le paramètre hab= est ignoré (habilitation prise au compte)",
+              forge.get("habilitation") == "public" and len(forge["resultats"]) == len(pub),
+              f"réclamé=confidentiel, réel={forge.get('habilitation')}")
+        check("le document confidentiel est masqué au lecteur public",
+              len(pub) == 0, f"{len(pub)} résultat(s)")
+        st, body, _, cookie = http(port, "/api/search?q=securite", session=SESSIONS["marie"])
         conf = json.loads(body)["resultats"]
-        check("le document confidentiel est masqué sans habilitation",
-              len(conf) > len(pub), f"public={len(pub)} confidentiel={len(conf)}")
+        check("le viseur habilité voit le document confidentiel", len(conf) >= 1,
+              f"{len(conf)} résultat(s)")
+
+        st, body, _, cookie = http(port, "/api/search?q=original", session=SESSIONS["pierre"])
+        check("« original » : un lecteur public ne voit que le public",
+              all(r["classification"] == "public" for r in json.loads(body)["resultats"]))
+
+        vus = {}
+        for role in ("pierre", "aline", "marie"):
+            st, body, _, cookie = http(port, "/api/records", session=SESSIONS[role])
+            vus[role] = len(json.loads(body)["resultats"])
+        check("la liste est filtrée par habilitation",
+              vus["pierre"] < vus["aline"] < vus["marie"],
+              f"pierre={vus['pierre']} aline={vus['aline']} marie={vus['marie']}")
+
+        st, _, _, cookie = http(port, "/api/records/4", session=SESSIONS["pierre"])
+        check("un document confidentiel est inaccessible en direct (403)", st == 403, f"HTTP {st}")
+        st, _, _, cookie = http(port, "/api/records/4/file", session=SESSIONS["pierre"])
+        check("son fichier l'est aussi (403)", st == 403, f"HTTP {st}")
+
+        print("\n=== VERROUS DE SÉCURITÉ ===")
+        st, _, _, _ = http(port, "/api/records", method="POST",
+                           data=json.dumps({"title": "hors habilitation",
+                                            "classification": "confidentiel"}).encode(),
+                           headers={"Content-Type": "application/json"},
+                           session=SESSIONS["aline"])
+        check("on ne crée pas un document au-delà de son habilitation (403)",
+              st == 403, f"HTTP {st} aline=interne, demandé=confidentiel")
+
+        # WebDAV : anonyme refusé, compte exigé
+        st, _, _, _ = http(port, "/dav/", "PROPFIND",
+                          b"<?xml version='1.0'?><D:propfind xmlns:D='DAV:'><D:prop/></D:propfind>",
+                          dict(Depth="0"), session="")
+        check("le lecteur réseau refuse un anonyme (401)", st == 401, f"HTTP {st}")
+        import base64 as _b64b
+        faux = {"Authorization": "Basic " + _b64b.b64encode(b"marie:mauvais").decode(),
+                "Depth": "0"}
+        st, _, _, _ = http(port, "/dav/", "PROPFIND",
+                          b"<?xml version='1.0'?><D:propfind xmlns:D='DAV:'><D:prop/></D:propfind>",
+                          faux)
+        check("le lecteur réseau refuse un mauvais mot de passe (401)", st == 401, f"HTTP {st}")
+
+        # les sessions sont stockées hachées et le jeton expire
+        import sqlite3 as _sq
+        with _sq.connect(db) as c:
+            jetons = [r[0] for r in c.execute("SELECT token_hash FROM sessions")]
+        check("aucun jeton de session n'est stocké en clair",
+              all(len(j) == 64 and SESSIONS["marie"] not in j for j in jetons),
+              f"{len(jetons)} session(s) hachée(s)")
+
+        print("\n=== TRAÇABILITÉ DES ACTEURS ===")
+        st, body, _, cookie = http(port, "/api/records", method="POST",
+                           data=json.dumps({"title": "Usurpation",
+                                            "body": "tentative"}).encode(),
+                           headers={"Content-Type": "application/json",
+                                    "X-Actor": "je-suis-le-ministre"},
+                           session=SESSIONS["aline"])
+        rec_usr = json.loads(body)["id"]
+        st, body, _, cookie = http(port, f"/api/records/{rec_usr}/audit", session=SESSIONS["marie"])
+        acteurs = {a["actor"] for a in json.loads(body)["piste"]}
+        check("X-Actor est ignoré : l'acteur est le compte connecté",
+              acteurs == {"aline"}, f"acteurs={sorted(acteurs)}")
+
+        st, body, _, cookie = http(port, f"/api/records/{rec_usr}/visas", method="POST",
+                           data=json.dumps({"role": "viseur",
+                                            "signer_name": "Nom Usurpé"}).encode(),
+                           headers={"Content-Type": "application/json"},
+                           session=SESSIONS["marie"])
+        visa = json.loads(body)
+        check("le nom porté au visa est celui du compte, pas du formulaire",
+              visa["signer_name"] == "Marie-Thérèse Ondo", visa["signer_name"])
+
+        st, body, _, cookie = http(port, "/api/audit/verifier")
+        etat = json.loads(body)
+        check("la chaîne d'audit est vérifiable", etat["valide"] is True,
+              f"{etat.get('entrees')} entrées")
+
+        import sqlite3
+        with sqlite3.connect(db) as c:
+            cible = c.execute("SELECT id FROM audit ORDER BY id LIMIT 1 OFFSET 2").fetchone()[0]
+            c.execute("UPDATE audit SET actor='ministre' WHERE id=?", (cible,))
+            c.commit()
+        st, body, _, cookie = http(port, "/api/audit/verifier")
+        etat = json.loads(body)
+        check("une modification du journal est détectée",
+              etat["valide"] is False and etat.get("rupture_a") == cible,
+              f"rupture à l'entrée {etat.get('rupture_a')}")
+        with sqlite3.connect(db) as c:
+            c.execute("UPDATE audit SET actor='jeu-demo' WHERE id=?", (cible,))
+            c.commit()
+        st, body, _, cookie = http(port, "/api/audit/verifier")
+        check("le journal redevient conforme une fois l'entrée restaurée",
+              json.loads(body)["valide"] is True)
 
         print("\n=== INTÉGRITÉ / VALEUR PROBANTE ===")
         payload = json.dumps({"title": "Test intégrité", "body": "contenu scellé"}).encode()
-        st, body, _ = http(port, "/api/records", "POST", payload,
+        st, body, _, cookie = http(port, "/api/records", "POST", payload,
                            {"Content-Type": "application/json"})
         rid = json.loads(body)["id"]
         content = b"Corps du document original.\n"
-        st, body, _ = http(port, f"/api/records/{rid}/file", "POST", content,
+        st, body, _, cookie = http(port, f"/api/records/{rid}/file", "POST", content,
                            {"X-Filename": "test.txt", "X-Actor": "test"})
         rec = json.loads(body)
         expected = hashlib.sha256(content).hexdigest()
         check("empreinte SHA-256 correcte", rec["sha256"] == expected, rec["sha256"][:16] + "…")
-        st, body, _ = http(port, f"/api/records/{rid}/file")
+        st, body, _, cookie = http(port, f"/api/records/{rid}/file")
         check("le fichier est restitué à l'octet près", body == content)
         # Le corps doit avoir été extrait du fichier et indexé automatiquement.
-        _, sbody, _ = http(port, "/api/search?q=original&hab=confidentiel")
+        _, sbody, _, cookie = http(port, "/api/search?q=original")
         check("le texte extrait du fichier est indexé",
               "test int" in sbody.decode("utf-8").lower())
 
         print("\n=== CIRCUIT DE VALIDATION ===")
         for target, should_ok in [("signe", False), ("en_traitement", True),
                                   ("vise", True), ("signe", True), ("archive", True)]:
-            st, body, _ = http(port, f"/api/records/{rid}/transitions", "POST",
+            st, body, _, cookie = http(port, f"/api/records/{rid}/transitions", "POST",
                                json.dumps({"vers": target, "actor": "test"}).encode(),
                                {"Content-Type": "application/json"})
             check(f"transition → {target} : {'acceptée' if should_ok else 'refusée'}",
                   (st == 200) == should_ok, f"HTTP {st}")
-        st, body, _ = http(port, f"/api/records/{rid}/audit")
+        st, body, _, cookie = http(port, f"/api/records/{rid}/audit")
         audit = json.loads(body)["piste"]
         check("chaque étape est journalisée", len(audit) >= 6, f"{len(audit)} entrées")
 
         print("\n=== PARAPHEUR : VISA VISIBLE ===")
         # un document neuf, à viser
-        _, body, _ = http(port, "/api/records", "POST",
+        _, body, _, cookie = http(port, "/api/records", "POST",
                           json.dumps({"title": "Courrier à viser",
                                       "body": "note interne"}).encode(),
                           {"Content-Type": "application/json"})
         pid = json.loads(body)["id"]
-        st, body, _ = http(port, f"/api/records/{pid}/visas", "POST",
+        st, body, _, cookie = http(port, f"/api/records/{pid}/visas", "POST",
                            json.dumps({"role": "viseur",
-                                       "signer_name": "Marie-Thérèse Ondo",
+                                       "signer_name": "Nom Usurpé",
                                        "signer_title": "Chef de service"}).encode(),
-                           {"Content-Type": "application/json"})
+                           {"Content-Type": "application/json"}, session=SESSIONS["marie"])
         visa = json.loads(body)
         check("un visa est enregistré", st == 201 and visa["role"] == "viseur")
         check("le visa porte une empreinte", len(visa["empreinte"]) == 64)
 
         # le PDF du parapheur doit être un vrai PDF
-        st, pdf, ms = http(port, f"/api/records/{pid}/parapheur.pdf")
+        st, pdf, ms, cookie = http(port, f"/api/records/{pid}/parapheur.pdf")
         check("l'annexe de visa est un PDF", st == 200 and pdf.startswith(b"%PDF"), f"{len(pdf)} o")
-        check("le PDF nomme le signataire", b"Marie-Th" in pdf and b"Ondo" in pdf)
+        # Le nom porté au PDF est celui du compte connecté (marie), et non
+        # le nom d'emprunt glissé dans le formulaire.
+        check("le PDF nomme le compte signataire, pas le formulaire",
+              b"Marie-Th" in pdf and b"Ondo" in pdf and b"Usurp" not in pdf,
+              "formulaire=Nom Usurpé → compte=Marie-Thérèse Ondo")
+        check("le visa consigné porte aussi le nom du compte",
+              visa["signer_name"] == "Marie-Thérèse Ondo", visa["signer_name"])
         check("le PDF contient une image (paraphe/QR)",
               b"/Subtype /Image" in pdf)
 
-        st, pdf2, _ = http(port, f"/api/records/{pid}/bordereau.pdf")
+        st, pdf2, _, cookie = http(port, f"/api/records/{pid}/bordereau.pdf")
         check("le bordereau imprimable est généré",
               st == 200 and pdf2.startswith(b"%PDF"), f"{len(pdf2)} o")
 
-        st, html, _ = http(port, f"/verifier/{pid}")
+        st, html, _, cookie = http(port, f"/verifier/{pid}")
         check("la page de vérification répond", st == 200 and b"INT" in html.upper())
 
         # le signataire fait avancer le circuit
@@ -184,27 +378,27 @@ def main():
         http(port, f"/api/records/{pid}/visas", "POST",
              json.dumps({"role": "signataire", "signer_name": "Jean-Paul Mba"}).encode(),
              {"Content-Type": "application/json"})
-        _, body, _ = http(port, f"/api/records/{pid}")
+        _, body, _, cookie = http(port, f"/api/records/{pid}")
         check("le visa du signataire fait passer à « signé »",
               json.loads(body)["status"] == "signe")
 
         # visa papier : tracé comme tel, sans paraphe apposé
-        st, body, _ = http(port, f"/api/records/{pid}/visas", "POST",
+        st, body, _, cookie = http(port, f"/api/records/{pid}/visas", "POST",
                            json.dumps({"role": "viseur", "signer_name": "Aline Nzue",
                                        "type_visa": "papier"}).encode(),
                            {"Content-Type": "application/json"})
         check("le visa papier est distingué", json.loads(body)["type_visa"] == "papier")
 
-        st, body, _ = http(port, f"/api/records/{pid}/visas")
+        st, body, _, cookie = http(port, f"/api/records/{pid}/visas")
         check("la chaîne de visas est restituée", len(json.loads(body)["visas"]) == 3)
 
         print("\n=== WEBDAV : LECTEUR RÉSEAU ===")
         # OPTIONS : le client apprend les capacités
-        st, body, _ = http(port, "/dav/", "OPTIONS")
+        st, body, _, cookie = http(port, "/dav/", "OPTIONS", headers=AUTH_DAV)
         check("OPTIONS annonce WebDAV", st == 200)
-        st, body, _ = http(port, "/dav/", "PROPFIND",
+        st, body, _, cookie = http(port, "/dav/", "PROPFIND",
                            b"<?xml version='1.0'?><D:propfind xmlns:D='DAV:'><D:prop/></D:propfind>",
-                           {"Depth": "1"})
+                           dict(AUTH_DAV, Depth="1"))
         check("PROPFIND liste la racine", st == 207 and b"multistatus" in body)
         check("les dossiers métier sont présents",
               "Courrier Arriv".encode() in body and b"Pieces" in body.replace(b"\xc3\xa8", b"e")
@@ -215,32 +409,33 @@ def main():
         check("l'arborescence est hiérarchique (pas plate)", nb == 6, f"{nb} collections")
 
         check("MKCOL crée un sous-dossier",
-              http(port, "/dav/Courrier%20Arriv%C3%A9e/2026", "MKCOL")[0] == 201)
+              http(port, "/dav/Courrier%20Arriv%C3%A9e/2026", "MKCOL", headers=AUTH_DAV)[0] == 201)
         # PUT : le Ctrl+S depuis Word
         contenu = b"Rapport annuel 2026, contenu de test.\n"
-        st, _, _ = http(port, "/dav/Courrier%20Arriv%C3%A9e/rapport.txt", "PUT", contenu)
+        st, _, _, cookie = http(port, "/dav/Courrier%20Arriv%C3%A9e/rapport.txt", "PUT", contenu, headers=AUTH_DAV)
         check("PUT dépose un fichier (Ctrl+S)", st == 201)
-        st, body, _ = http(port, "/dav/Courrier%20Arriv%C3%A9e/rapport.txt")
+        st, body, _, cookie = http(port, "/dav/Courrier%20Arriv%C3%A9e/rapport.txt", headers=AUTH_DAV)
         check("GET relit le fichier à l'identique", body == contenu)
-        st, _, _ = http(port, "/dav/Courrier%20Arriv%C3%A9e/rapport.txt", "PUT",
-                        b"version 2\n")
+        st, _, _, cookie = http(port, "/dav/Courrier%20Arriv%C3%A9e/rapport.txt", "PUT",
+                        b"version 2\n", headers=AUTH_DAV)
         check("un second PUT crée une nouvelle version", st == 204)
 
         # garde-fou : verrous des suites bureautiques
         for lockname in ("~$rapport.docx", ".~lock.notes.odt%23", "~WRL0003.tmp"):
-            st, _, _ = http(port, f"/dav/Courrier%20Arriv%C3%A9e/{lockname}", "PUT", b"x")
+            st, _, _, cookie = http(port, f"/dav/Courrier%20Arriv%C3%A9e/{lockname}", "PUT", b"x")
             check(f"le verrou « {lockname} » est refusé", st == 403, f"HTTP {st}")
 
         # garde-fou : traversée de répertoire
-        st, _, _ = http(port, "/dav/../../etc/passwd", "PROPFIND", b"<D:propfind/>",
-                        {"Depth": "0"})
+        st, _, _, cookie = http(port, "/dav/../../etc/passwd", "PROPFIND", b"<D:propfind/>",
+                        dict(AUTH_DAV, Depth="0"))
         check("la traversée « .. » est refusée", st in (400, 404), f"HTTP {st}")
 
         # MOVE : ranger sans télécharger/retéléverser
-        st, _, _ = http(port, "/dav/Courrier%20Arriv%C3%A9e/rapport.txt", "MOVE", b"",
-                        {"Destination": f"http://127.0.0.1:{port}/dav/Courrier%20D%C3%A9part/rapport.txt"})
+        st, _, _, cookie = http(port, "/dav/Courrier%20Arriv%C3%A9e/rapport.txt", "MOVE", b"",
+                        dict(AUTH_DAV,
+                             Destination=f"http://127.0.0.1:{port}/dav/Courrier%20D%C3%A9part/rapport.txt"))
         check("MOVE déplace le fichier", st == 201)
-        st, _, _ = http(port, "/dav/Courrier%20D%C3%A9part/rapport.txt")
+        st, _, _, cookie = http(port, "/dav/Courrier%20D%C3%A9part/rapport.txt", headers=AUTH_DAV)
         check("le fichier est bien au nouvel emplacement", st == 200)
 
         print("\n=== DOSSIER SURVEILLÉ (scanner) ===")
@@ -309,12 +504,12 @@ def main():
                   keli_qrdecode.decode_png(fh.read()) == "KELI|KELI-2026-000042|9f2a1c3d")
 
         # 4. rattachement : le scan rejoint le document au lieu de le dupliquer
-        _, body, _ = http(port, "/api/records", "POST",
+        _, body, _, cookie = http(port, "/api/records", "POST",
                           json.dumps({"title": "Liasse à signer",
                                       "reference": "TEST-QR-001"}).encode(),
                           {"Content-Type": "application/json"})
         cible = json.loads(body)["id"]
-        _, avant, _ = http(port, "/api/records")
+        _, avant, _, cookie = http(port, "/api/records")
         n_avant = len(json.loads(avant)["resultats"])
 
         code2 = keli_qr.QRCode.encode("KELI|TEST-QR-001|abc123", "M")
@@ -329,14 +524,18 @@ def main():
               rep["id"] == cible and
               rep.get("_rattachement", {}).get("reference") == "TEST-QR-001")
 
-        _, apres, _ = http(port, "/api/records")
+        _, apres, _, cookie = http(port, "/api/records")
         n_apres = len(json.loads(apres)["resultats"])
         check("aucun doublon n'est créé", n_apres == n_avant, f"{n_avant} -> {n_apres}")
 
-        _, visas_body, _ = http(port, f"/api/records/{cible}/visas")
+        _, visas_body, _, cookie = http(port, f"/api/records/{cible}/visas")
         visas = json.loads(visas_body)["visas"]
         check("un visa papier est consigné au retour de liasse",
               any(v["type_visa"] == "papier" for v in visas))
+        check("le visa papier n'accorde aucun droit de signature",
+              all(v["role"] != "signataire" for v in visas)
+              and any(v["role"] == "papier" for v in visas),
+              "rôle papier distinct")
 
         # un scan SANS QR doit, lui, créer un nouveau document
         chemin3 = _png(os.path.join(tmp, "scan_sans_qr.png"),
@@ -353,11 +552,11 @@ def main():
                       if not l.strip().startswith("#")))
 
         print("\n=== SYNCHRONISATION DIFFÉRENTIELLE ===")
-        st, body, _ = http(port, "/api/sync?since=1970-01-01T00:00:00Z")
+        st, body, _, cookie = http(port, "/api/sync?since=1970-01-01T00:00:00Z")
         first = json.loads(body)
         cursor = first["cursor"]
         time.sleep(1.1)
-        st, body, _ = http(port, "/api/sync?since=" + urllib.parse.quote(cursor))
+        st, body, _, cookie = http(port, "/api/sync?since=" + urllib.parse.quote(cursor))
         second = json.loads(body)
         check("la 1re synchro transporte tout", first["count"] >= 5, f"{first['count']} doc")
         check("la 2e synchro ne transporte que le delta", second["count"] < first["count"],
@@ -369,10 +568,12 @@ def main():
 
         print("\n=== POIDS DE L'INTERFACE (liaison lente) ===")
         total = 0
-        for p in ["/", "/static/app.css", "/static/app.js"]:
-            st, body, _ = http(port, p)
+        for p in ["/", "/static/app.css", "/static/app.js",
+                  "/static/auth.css", "/static/auth.js"]:
+            st, body, _, cookie = http(port, p)
             total += len(body)
-        check("interface complète < 60 Ko", total < 60_000, f"{total/1024:.1f} Ko")
+        check("interface complète (connexion comprise) < 60 Ko",
+              total < 60_000, f"{total/1024:.1f} Ko")
 
         print("\n=== AUCUNE SORTIE RÉSEAU / TÉLÉMÉTRIE ===")
         with open(APP, encoding="utf-8") as fh:
@@ -395,7 +596,7 @@ def main():
 
         times = []
         for _ in range(20):
-            st, body, ms = http(port, "/api/search?q=administratif&limit=20")
+            st, body, ms, cookie = http(port, "/api/search?q=administratif&limit=20")
             times.append(ms)
         times.sort()
         p50, p95 = times[len(times)//2], times[int(len(times)*0.95)]

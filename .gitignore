@@ -60,6 +60,7 @@ test-output
 
 # KELI pilot runtime data
 pilot/data/
+pilot/hotfolder/
 
 # Python
 __pycache__/

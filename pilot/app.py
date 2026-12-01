@@ -40,6 +40,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import parapheur
 import webdav
 import qrdecode
+import auth
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(APP_DIR, "static")
@@ -96,13 +97,35 @@ CREATE TRIGGER IF NOT EXISTS records_au AFTER UPDATE ON records BEGIN
   VALUES (new.id, new.reference, new.title, new.correspondent, new.tags, new.body);
 END;
 
+CREATE TABLE IF NOT EXISTS users (
+    username        TEXT PRIMARY KEY,
+    password_hash   TEXT NOT NULL,
+    full_name       TEXT NOT NULL,
+    fonction        TEXT,
+    role            TEXT NOT NULL DEFAULT 'lecteur',
+    classification  TEXT NOT NULL DEFAULT 'public',
+    actif           INTEGER NOT NULL DEFAULT 1,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    username   TEXT NOT NULL REFERENCES users(username),
+    created_at TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    ip         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(username);
+
 CREATE TABLE IF NOT EXISTS audit (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
     record_id INTEGER,
     action    TEXT NOT NULL,
     actor     TEXT NOT NULL DEFAULT 'systeme',
     at        TEXT NOT NULL,
-    detail    TEXT
+    detail    TEXT,
+    prev_hash TEXT,
+    hash      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_audit_record ON audit(record_id);
 
@@ -172,6 +195,12 @@ def init_db(db_path: str) -> None:
             conn.execute("ALTER TABLE records ADD COLUMN folder_path TEXT NOT NULL DEFAULT ''")
             conn.commit()
         ensure_root_folders(conn)
+        # migration : chaîne d'audit sur une base existante
+        acols = {r["name"] for r in conn.execute("PRAGMA table_info(audit)")}
+        if "hash" not in acols:
+            conn.execute("ALTER TABLE audit ADD COLUMN prev_hash TEXT")
+            conn.execute("ALTER TABLE audit ADD COLUMN hash TEXT")
+            conn.commit()
 
 
 def strip_accents(text: str) -> str:
@@ -199,9 +228,19 @@ def extract_text(raw: bytes, filename: str) -> str:
 
 def audit(conn: sqlite3.Connection, record_id: int | None, action: str,
           actor: str, detail: str = "") -> None:
+    """Consigne une entrée dans la chaîne d'audit.
+
+    Chaque entrée porte l'empreinte de la précédente : supprimer ou modifier
+    une ligne rompt toute la suite, ce qui rend l'altération détectable par un
+    simple recalcul (`auth.verify_chain`).
+    """
+    prev = auth.last_hash(conn)
+    at = now_iso()
+    h = auth.audit_hash(prev, record_id, action, actor, at, detail)
     conn.execute(
-        "INSERT INTO audit(record_id, action, actor, at, detail) VALUES (?,?,?,?,?)",
-        (record_id, action, actor, now_iso(), detail),
+        "INSERT INTO audit(record_id, action, actor, at, detail, prev_hash, hash) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (record_id, action, actor, at, detail, prev, h),
     )
 
 
@@ -239,7 +278,7 @@ def create_record(conn: sqlite3.Connection, payload: dict) -> dict:
     if not payload.get("reference"):
         conn.execute("UPDATE records SET reference=? WHERE id=?",
                      (f"KELI-{ts[:4]}-{rid:06d}", rid))
-    audit(conn, rid, "creation", payload.get("actor", "agent"), title)
+    audit(conn, rid, "creation", payload.get("_actor", "inconnu"), title)
     conn.commit()
     return get_record(conn, rid)
 
@@ -373,15 +412,19 @@ def add_visa(conn: sqlite3.Connection, record_id: int, payload: dict,
         (record_id, role, name, payload.get("signer_title"), type_visa,
          payload.get("commentaire"), at, signature_png, empreinte),
     )
+    # l'acteur porté au journal est l'identifiant de connexion, distinct du
+    # nom affiché sur le PDF : deux homonymes restent distinguables en audit.
+    audit_actor = payload.get("_login") or name
     vid = cur.lastrowid
-    audit(conn, record_id, f"visa:{role}", name,
+    audit(conn, record_id, f"visa:{role}", audit_actor,
           f"{role} par {name} ({type_visa}) empreinte {empreinte[:12]}")
 
     # le signataire fait avancer le circuit vers « signé »
     if role == "signataire" and record["status"] == "vise":
         conn.execute("UPDATE records SET status='signe', updated_at=?, version=version+1 "
                      "WHERE id=?", (at, record_id))
-        audit(conn, record_id, "transition:vise->signe", name, "visa du signataire")
+        audit(conn, record_id, "transition:vise->signe", audit_actor,
+              "visa du signataire")
     conn.commit()
 
     visa = dict(conn.execute("SELECT * FROM visas WHERE id=?", (vid,)).fetchone())
@@ -585,8 +628,11 @@ def ingest_scan(conn: sqlite3.Connection, filename: str, data: bytes,
             rec = attach_file(conn, rid, data, filename, actor)
             audit(conn, rid, "scan_rattache", actor,
                   f"QR lu : {info['qr'][:48]} — scan rattaché automatiquement")
+            # Rôle « papier » et non « viseur » : le rattachement prouve qu'une
+            # liasse est revenue signée, il n'accorde aucun droit de signature
+            # ni de transition dans le circuit.
             add_visa(conn, rid, {
-                "role": "viseur",
+                "role": "papier",
                 "signer_name": "Signature manuscrite (scan)",
                 "signer_title": "Retour de liasse signée",
                 "type_visa": "papier",
@@ -751,19 +797,52 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, data, ctype=webdav.mime_type(name), extra={
                     "ETag": '"%s"' % (row["sha256"] or "")[:32],
                     "Content-Disposition": f'inline; filename="{name}"'})
+            if path == "/api/auth/moi":
+                # 401 et non 200 : c'est ce que l'interface teste pour
+                # décider d'afficher l'écran de connexion.
+                u = self._current_user()
+                if not u:
+                    return self._json(401, {"erreur": "non authentifié",
+                                            "utilisateur": None})
+                return self._json(200, {"utilisateur": u})
+            if path == "/api/users":
+                if self._require("administrer") is None:
+                    return
+                with connect(self.db_path) as conn:
+                    return self._json(200, {"utilisateurs": auth.list_users(conn)})
+            if path == "/api/audit/verifier":
+                if self._require("administrer") is None:
+                    return
+                with connect(self.db_path) as conn:
+                    return self._json(200, auth.verify_chain(conn))
+            if path == "/api/sessions":
+                if self._require("administrer") is None:
+                    return
+                with connect(self.db_path) as conn:
+                    return self._json(200, {"sessions": auth.active_sessions(conn)})
             if path == "/api/health":
                 return self._json(200, {"statut": "ok", "heure": now_iso()})
             if path == "/api/stats":
+                if self._require("administrer") is None:
+                    return
                 with connect(self.db_path) as conn:
                     return self._json(200, stats(conn))
             if path == "/api/search":
+                user = self._require("rechercher")
+                if user is None:
+                    return
                 q = (qs.get("q") or [""])[0]
                 limit = int((qs.get("limit") or ["20"])[0])
-                hab = (qs.get("hab") or ["confidentiel"])[0]
+                # L'habilitation est celle du COMPTE. Le paramètre « hab »
+                # autrefois accepté du client permettait de lire les documents
+                # confidentiels en changeant l'URL : il est ignoré.
+                hab = auth.max_classification(user)
                 with connect(self.db_path) as conn:
                     return self._json(200, {"requete": q, "habilitation": hab,
                                             "resultats": search(conn, q, limit, hab)})
             if path == "/api/sync":
+                if self._require("rechercher") is None:
+                    return
                 since = (qs.get("since") or ["1970-01-01T00:00:00Z"])[0]
                 limit = int((qs.get("limit") or ["200"])[0])
                 with connect(self.db_path) as conn:
@@ -771,21 +850,33 @@ class Handler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/records/(\d+)", path)
             if m:
                 with connect(self.db_path) as conn:
-                    return self._json(200, get_record(conn, int(m.group(1))))
+                    rec = get_record(conn, int(m.group(1)))
+                user = self._require("lire", rec)
+                if user is None:
+                    return
+                return self._json(200, rec)
             m = re.fullmatch(r"/api/records/(\d+)/audit", path)
             if m:
+                with connect(self.db_path) as conn:
+                    _rec = get_record(conn, int(m.group(1)))
+                if self._require("lire", _rec) is None:
+                    return
                 with connect(self.db_path) as conn:
                     rows = conn.execute(
                         "SELECT * FROM audit WHERE record_id=? ORDER BY id", (int(m.group(1)),)
                     ).fetchall()
                     return self._json(200, {"piste": [dict(r) for r in rows]})
             if path == "/api/arborescence":
+                if self._require("rechercher") is None:
+                    return
                 with connect(self.db_path) as conn:
                     return self._json(200, {
                         "dossiers": all_folder_paths(conn),
                         "hotfolder": HOTFOLDER.status() if HOTFOLDER else None,
                     })
             if path == "/api/parapheur/a-traiter":
+                if self._require("viser") is None:
+                    return
                 with connect(self.db_path) as conn:
                     rows = conn.execute(
                         """SELECT r.id, r.reference, r.title, r.status, r.updated_at,
@@ -798,13 +889,19 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 with connect(self.db_path) as conn:
                     rid = int(m.group(1))
-                    get_record(conn, rid)          # 404 si absent
+                    rec = get_record(conn, rid)     # 404 si absent
+                if self._require("lire", rec) is None:
+                    return
+                with connect(self.db_path) as conn:
                     return self._json(200, {"visas": list_visas(conn, rid)})
             m = re.fullmatch(r"/api/records/(\d+)/parapheur\.pdf", path)
             if m:
                 with connect(self.db_path) as conn:
                     rid = int(m.group(1))
                     record = get_record(conn, rid)
+                if self._require("lire", record) is None:
+                    return
+                with connect(self.db_path) as conn:
                     pdf = parapheur.annexe_signatures(record, visas_raw(conn, rid))
                 return self._send(200, pdf, ctype="application/pdf", extra={
                     "Content-Disposition": f'inline; filename="annexe-visa-{rid}.pdf"'})
@@ -813,6 +910,9 @@ class Handler(BaseHTTPRequestHandler):
                 with connect(self.db_path) as conn:
                     rid = int(m.group(1))
                     record = get_record(conn, rid)
+                if self._require("lire", record) is None:
+                    return
+                with connect(self.db_path) as conn:
                     pdf = parapheur.bordereau_impression(record, verify_url(record))
                 return self._send(200, pdf, ctype="application/pdf", extra={
                     "Content-Disposition": f'attachment; filename="bordereau-{rid}.pdf"'})
@@ -821,6 +921,9 @@ class Handler(BaseHTTPRequestHandler):
                 with connect(self.db_path) as conn:
                     rid = int(m.group(1))
                     record = get_record(conn, rid)
+                if self._require("lire", record) is None:
+                    return
+                with connect(self.db_path) as conn:
                     pdf = parapheur.page_de_garde(record, verify_url(record))
                 return self._send(200, pdf, ctype="application/pdf", extra={
                     "Content-Disposition": f'inline; filename="garde-{rid}.pdf"'})
@@ -829,6 +932,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._page_verification(int(m.group(1)))
             m = re.fullmatch(r"/api/records/(\d+)/file", path)
             if m:
+                with connect(self.db_path) as conn:
+                    rec = get_record(conn, int(m.group(1)))
+                if self._require("lire", rec) is None:
+                    return
                 with connect(self.db_path) as conn:
                     row = conn.execute("SELECT b.data, r.filename, r.sha256 FROM blobs b "
                                        "JOIN records r ON r.id=b.record_id WHERE b.record_id=?",
@@ -841,12 +948,18 @@ class Handler(BaseHTTPRequestHandler):
                                              f'attachment; filename="{row["filename"] or "document"}"',
                                              "X-Content-SHA256": row["sha256"] or ""})
             if path == "/api/records":
+                user = self._require("rechercher")
+                if user is None:
+                    return
+                avec_droit = [c for c, r in auth.CLASS_RANK.items()
+                              if r <= auth.CLASS_RANK[auth.max_classification(user)]]
+                marks = ",".join("?" for _ in avec_droit)
                 with connect(self.db_path) as conn:
                     rows = conn.execute(
-                        """SELECT id, reference, title, doc_type, direction, correspondent,
-                                  doc_date, classification, status, owner, updated_at, size_bytes
-                           FROM records WHERE deleted=0 ORDER BY updated_at DESC LIMIT 100"""
-                    ).fetchall()
+                        f"""SELECT id, reference, title, doc_type, direction, correspondent,
+                                   doc_date, classification, status, owner, updated_at, size_bytes
+                            FROM records WHERE deleted=0 AND classification IN ({marks})
+                            ORDER BY updated_at DESC LIMIT 100""", avec_droit).fetchall()
                     return self._json(200, {"resultats": [dict(r) for r in rows]})
             return self._err(404, "route inconnue")
         except KeyError as exc:
@@ -860,19 +973,60 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         try:
+            if path == "/api/auth/login":
+                return self._handle_login(self._json_body())
+            if path == "/api/auth/logout":
+                return self._handle_logout()
+            if path == "/api/auth/moi":
+                user = self._require("rechercher")
+                if user is None:
+                    return
+                return self._json(200, {"utilisateur": user})
+            if path == "/api/users":
+                user = self._require("administrer")
+                if user is None:
+                    return
+                p = self._json_body()
+                with connect(self.db_path) as conn:
+                    u = auth.create_user(conn, p.get("username", ""),
+                                         p.get("password", ""),
+                                         p.get("full_name", ""),
+                                         p.get("role", "lecteur"),
+                                         p.get("classification", "public"),
+                                         p.get("fonction", ""))
+                    audit(conn, None, "creation_utilisateur", user["username"],
+                          f"{u['username']} ({u['role']}/{u['classification']})")
+                    conn.commit()
+                return self._json(201, u)
             if path == "/api/records":
+                user = self._require("deposer")
+                if user is None:
+                    return
                 payload = self._json_body()
+                # l'acteur vient de la session, jamais du corps de la requête
+                payload["_actor"] = user["username"]
+                payload.setdefault("owner", user["username"])
+                if auth.CLASS_RANK.get(payload.get("classification", "interne"), 1) > \
+                        auth.CLASS_RANK.get(auth.max_classification(user), 0):
+                    return self._json(403, {"erreur":
+                        "vous ne pouvez pas créer un document au-delà de votre habilitation"})
                 with connect(self.db_path) as conn:
                     return self._json(201, create_record(conn, payload))
             m = re.fullmatch(r"/api/records/(\d+)/file", path)
             if m:
+                user = self._require("deposer")
+                if user is None:
+                    return
                 raw = self._body()
                 filename = unquote((self.headers.get("X-Filename") or "document").strip())
-                actor = self.headers.get("X-Actor") or "agent"
+                actor = user["username"]      # plus de X-Actor déclaratif
                 with connect(self.db_path) as conn:
                     return self._json(201, attach_file(conn, int(m.group(1)), raw, filename, actor))
             m = re.fullmatch(r"/api/records/(\d+)/visas", path)
             if m:
+                user = self._require("viser")
+                if user is None:
+                    return
                 ctype = self.headers.get("Content-Type") or ""
                 signature = None
                 if ctype.startswith("multipart/form-data"):
@@ -886,18 +1040,33 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     payload = self._json_body()
                 payload.pop("signature_png_base64", None)
+                # Un signataire ne peut pas viser à la place d'un autre : le
+                # nom porté au PDF est celui du compte connecté.
+                payload["signer_name"] = user.get("full_name") or user["username"]
+                payload["_login"] = user["username"]
+                if user.get("fonction") and not payload.get("signer_title"):
+                    payload["signer_title"] = user["fonction"]
+                payload["type_visa"] = payload.get("type_visa", "electronique")
+                if payload.get("role") == "signataire" and \
+                        auth.ROLE_RANK.get(user.get("role"), 0) < auth.ROLE_RANK["viseur"]:
+                    return self._json(403, {"erreur": "seul un viseur peut signer"})
                 with connect(self.db_path) as conn:
                     return self._json(201, add_visa(conn, int(m.group(1)), payload,
                                                     signature))
             m = re.fullmatch(r"/api/records/(\d+)/transitions", path)
             if m:
+                # L'autorisation passe AVANT l'analyse du corps : un anonyme
+                # n'apprend rien de la forme attendue (400 vs 401 fuit).
+                user = self._require("transitioner")
+                if user is None:
+                    return
                 payload = self._json_body()
                 target = payload.get("vers") or payload.get("to")
                 if not target:
                     raise ValueError("champ 'vers' obligatoire")
                 with connect(self.db_path) as conn:
                     return self._json(200, transition(conn, int(m.group(1)), target,
-                                                      payload.get("actor", "agent"),
+                                                      user["username"],
                                                       payload.get("commentaire", "")))
             return self._err(404, "route inconnue")
         except KeyError as exc:
@@ -906,6 +1075,85 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(400, str(exc))
         except Exception as exc:  # pragma: no cover
             return self._err(500, f"erreur interne : {exc}")
+
+    # ── identité et autorisation ─────────────────────────────
+    def _entete(self, nom: str, defaut: str = "") -> str:
+        """En-tête HTTP, insensible à la casse (RFC 7230 §3.2)."""
+        for cle, val in self.headers.items():
+            if cle.lower() == nom.lower():
+                return val
+        return defaut
+
+    def _token(self) -> str | None:
+        """Jeton de session : cookie, ou en-tête Bearer pour l'API."""
+        cookie = self.headers.get("Cookie") or ""
+        for part in cookie.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "keli_session" and v:
+                return unquote(v)
+        header = self.headers.get("Authorization") or ""
+        if header.startswith("Bearer "):
+            return header[7:].strip()
+        return None
+
+    def _current_user(self):
+        with connect(self.db_path) as conn:
+            return auth.resolve_session(conn, self._token())
+
+    def _require(self, action: str, resource: dict | None = None):
+        """Contrôle d'accès centralisé.
+
+        Renvoie l'utilisateur, ou None après avoir déjà écrit la réponse
+        (401 sans identité, 403 identité insuffisante). Un seul endroit à
+        auditer : c'est délibéré.
+        """
+        user = self._current_user()
+        if user is None:
+            self._json(401, {"erreur": "authentification requise"})
+            return None
+        if not auth.can(user, action, resource):
+            self._json(403, {"erreur": f"droits insuffisants pour « {action} »"})
+            return None
+        return user
+
+    def _actor(self) -> str:
+        """Nom porté au journal : TOUJOURS l'utilisateur authentifié."""
+        user = self._current_user()
+        return user["username"] if user else "anonyme"
+
+    def _handle_login(self, payload: dict):
+        username = payload.get("username", "")
+        password = payload.get("password", "")
+        try:
+            with connect(self.db_path) as conn:
+                auth.purge_expired_sessions(conn)
+                token, user = auth.login(conn, username, password)
+                audit(conn, None, "connexion", user["username"],
+                      f"IP {self.client_address[0]}")
+                conn.commit()
+        except PermissionError as exc:
+            with connect(self.db_path) as conn:
+                audit(conn, None, "connexion_echouee", (username or "?")[:40],
+                      f"IP {self.client_address[0]}")
+                conn.commit()
+            return self._json(401, {"erreur": str(exc)})
+        cookie = (f"keli_session={token}; Path=/; HttpOnly; SameSite=Strict; "
+                  f"Max-Age={auth.SESSION_TTL}")
+        # Le jeton ne circule que par le cookie HttpOnly : le corps de la
+        # réponse n'en porte aucune trace, donc un script injecté ne peut pas
+        # le lire. Les clients non-navigateur relisent le Set-Cookie.
+        return self._json(200, {"utilisateur": user}, extra={"Set-Cookie": cookie})
+
+    def _handle_logout(self):
+        with connect(self.db_path) as conn:
+            user = auth.resolve_session(conn, self._token())
+            if user:
+                audit(conn, None, "deconnexion", user["username"], "")
+            auth.logout(conn, self._token())
+            conn.commit()
+        return self._json(200, {"ok": True},
+                          extra={"Set-Cookie": "keli_session=; Path=/; HttpOnly; SameSite=Strict; "
+                                 "Max-Age=0"})
 
     # ── WebDAV ───────────────────────────────────────────────
     def _dav_href(self, parts: list[str], is_dir: bool) -> str:
@@ -920,6 +1168,11 @@ class Handler(BaseHTTPRequestHandler):
             return "", ""
         return "/".join(parts[:-1]), parts[-1]
 
+    @property
+    def _dav_actor(self) -> str:
+        """Compte à l'origine de l'écriture WebDAV (jamais un générique)."""
+        return getattr(self, "_dav_user", None) or "webdav"
+
     def _dav_auth_ok(self) -> bool:
         """Authentification HTTP Basic, facultative.
 
@@ -927,11 +1180,18 @@ class Handler(BaseHTTPRequestHandler):
         choix de déploiement explicite, pas un oubli. En production, renseigner
         KELI_DAV_USER / KELI_DAV_PASSWORD.
         """
-        user = os.environ.get("KELI_DAV_USER")
-        password = os.environ.get("KELI_DAV_PASSWORD")
-        if not user:
-            return True
         header = self.headers.get("Authorization") or ""
+        # Le lecteur réseau (WebDAV) emploie l'authentification Basic, que les
+        # systèmes d'exploitation savent mémoriser ; le navigateur emploie
+        # le jeton de session. Les deux aboutissent au même compte.
+        if header.startswith("Bearer "):
+            with connect(self.db_path) as conn:
+                u = auth.resolve_session(conn, header[7:].strip())
+                if not u:
+                    return False
+                self._dav_user = u["username"]
+                self._dav_role = u["role"]
+                return True
         if not header.startswith("Basic "):
             return False
         try:
@@ -939,7 +1199,16 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return False
         got_user, _, got_pass = decoded.partition(":")
-        return got_user == user and got_pass == password
+        with connect(self.db_path) as conn:
+            row = conn.execute("SELECT password_hash, actif, role FROM users "
+                               "WHERE username=?", (got_user.lower(),)).fetchone()
+            if not row or not row["actif"]:
+                return False
+            if not auth.verify_password(got_pass, row["password_hash"]):
+                return False
+            self._dav_user = got_user.lower()
+            self._dav_role = row["role"]
+            return True
 
     def _dav_denied(self):
         self._send(401, b"Authentification requise", ctype="text/plain; charset=utf-8",
@@ -1036,16 +1305,16 @@ class Handler(BaseHTTPRequestHandler):
             existing = find_record_in_folder(conn, folder, name)
             try:
                 if existing is not None:
-                    rec = attach_file(conn, existing, data, name, "webdav")
+                    rec = attach_file(conn, existing, data, name, self._dav_actor)
                     status = 204
                 else:
                     if webdav.should_ignore(name):
                         return self._err(403, "fichier ignoré (verrou ou temporaire)")
-                    rec = ingest_file(conn, name, data, folder, "webdav")
+                    rec = ingest_file(conn, name, data, folder, self._dav_actor)
                     status = 201
             except ValueError as exc:
                 return self._err(400, str(exc))
-            audit(conn, rec["id"], "depot_webdav", "webdav", f"{name} -> /{folder}")
+            audit(conn, rec["id"], "depot_webdav", self._dav_actor, f"{name} -> /{folder}")
             conn.commit()
         self._send(status, b"", ctype="text/plain",
                    extra={"ETag": '"%s"' % (rec.get("sha256") or "")[:32]})
@@ -1073,7 +1342,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(404, "introuvable")
             conn.execute("UPDATE records SET deleted=1, updated_at=? WHERE id=?",
                          (now_iso(), rid))
-            audit(conn, rid, "suppression_webdav", "webdav", name)
+            audit(conn, rid, "suppression_webdav", self._dav_actor, name)
             conn.commit()
         self._send(204, b"", ctype="text/plain")
 
@@ -1101,7 +1370,7 @@ class Handler(BaseHTTPRequestHandler):
             conn.execute("UPDATE records SET folder_path=?, filename=?, updated_at=?, "
                          "version=version+1 WHERE id=?",
                          (dst_folder, dst_name, now_iso(), rid))
-            audit(conn, rid, "deplacement_webdav", "webdav",
+            audit(conn, rid, "deplacement_webdav", self._dav_actor,
                   f"/{src_folder}/{src_name} -> /{dst_folder}/{dst_name}")
             conn.commit()
         self._send(201, b"", ctype="text/plain")
@@ -1219,6 +1488,50 @@ def seed(db_path: str, demo: bool) -> None:
     print(f"[keli] jeu de démonstration : {len(exemples)} documents chargés")
 
 
+# Comptes de démonstration : un par échelon de la hiérarchie, pour que
+# l'on puisse constater en direct que les droits changent le résultat.
+DEMO_USERS = [
+    ("marie", "Marie-Thérèse Ondo", "viseur", "confidentiel", "Chef de service, Bureau d'Ordre"),
+    ("aline", "Aline Nzue", "redacteur", "interne", "Rédactrice"),
+    ("pierre", "Pierre Nguema", "lecteur", "public", "Agent courrier"),
+]
+
+
+def seed_users(db_path: str, demo: bool) -> None:
+    """Comptes : administrateur d'amorçage + un agent par échelon.
+
+    Le mot de passe de démonstration n'est posé que si KELI_DEMO_USERS=1 ;
+    en production, l'administrateur crée les comptes un par un.
+    """
+    with connect(db_path) as conn:
+        if conn.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+            return
+        mdp_admin = os.environ.get("KELI_ADMIN_PASSWORD")
+        admin_pwd = mdp_admin or "ChangezMoi2026!"
+        auth.create_user(conn, "admin", admin_pwd, "Administrateur KELI",
+                         "administrateur", "confidentiel", "Administrateur système")
+        print("[keli] compte d'amorçage : admin / "
+              + ("*** (variable KELI_ADMIN_PASSWORD)" if mdp_admin else admin_pwd))
+        if not mdp_admin:
+            print("[keli] ⚠ AVERTISSEMENT : mot de passe par défaut, "
+                  "à changer avant tout déploiement")
+        # le scanner est un compte à part entière : ses dépôts sont traçables
+        # et ne peuvent pas être confondus avec ceux d'un agent.
+        auth.create_user(conn, "scanner", os.urandom(24).hex(),
+                         "Scanner — Courrier Arrivée", "redacteur", "interne",
+                         "Automate de numérisation")
+        if demo and os.environ.get("KELI_DEMO_USERS", "1") == "1":
+            for username, full_name, role, classif, fonction in DEMO_USERS:
+                try:
+                    auth.create_user(conn, username, "Keli2026!", full_name, role,
+                                     classif, fonction)
+                except ValueError as e:
+                    print(f"[keli] compte {username} ignoré : {e}")
+            print("[keli] comptes de démonstration : marie / aline / pierre, "
+                  "mot de passe Keli2026!")
+        conn.commit()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="KELI — noyau documentaire souverain")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8080)))
@@ -1232,6 +1545,7 @@ def main() -> None:
     init_db(args.db)
     Handler.db_path = args.db
     Handler.quiet = args.quiet
+    seed_users(args.db, not args.no_demo)
     seed(args.db, not args.no_demo)
 
     # dossier surveillé : les scanners déposent, KELI ingère

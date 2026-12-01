@@ -41,6 +41,9 @@ ROLE_LABEL = {
     "redacteur": "Rédacteur",
     "viseur": "Viseur",
     "signataire": "Signataire",
+    # retour de liasse : atteste qu'un document papier signé est revenu,
+    # sans conférer les droits d'un visa électronique.
+    "papier": "Retour de liasse (papier)",
 }
 
 
