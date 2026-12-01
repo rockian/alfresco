@@ -128,6 +128,21 @@ def main():
         time.sleep(0.02)
     check("le service démarre et répond", ready_ms is not None, f"{ready_ms or 0:.0f} ms")
 
+    try:
+        _corps(port, db, tmp, proc)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print("\n" + "=" * 58)
+
+
+def _corps(port, db, tmp, proc):
     print("\n=== AUTHENTIFICATION ===")
     for role in ("admin", "marie", "aline", "pierre"):
         mdp = "ChangezMoi2026!" if role == "admin" else "Keli2026!"
@@ -252,6 +267,16 @@ def main():
                           b"<?xml version='1.0'?><D:propfind xmlns:D='DAV:'><D:prop/></D:propfind>",
                           faux)
         check("le lecteur réseau refuse un mauvais mot de passe (401)", st == 401, f"HTTP {st}")
+        # pierre est simple lecteur : il monte le lecteur, mais ne supprime pas
+        lecteur = {"Authorization": "Basic " + _b64b.b64encode(
+            b"pierre:Keli2026!").decode()}
+        st, _, _, _ = http(port, "/dav/", "PROPFIND",
+                          b"<?xml version='1.0'?><D:propfind xmlns:D='DAV:'><D:prop/></D:propfind>",
+                          dict(lecteur, Depth="0"), session="")
+        check("un lecteur peut parcourir le lecteur réseau", st == 207, f"HTTP {st}")
+        st, _, _, _ = http(port, "/dav/Courrier%20Arriv%C3%A9e/rapport.txt", "DELETE",
+                          None, lecteur, session="")
+        check("un lecteur ne peut pas supprimer par WebDAV (403)", st == 403, f"HTTP {st}")
 
         # les sessions sont stockées hachées et le jeton expire
         import sqlite3 as _sq
@@ -584,6 +609,19 @@ def main():
                                     "Courrier Arrivée", "scanner")
         check("un scan sans QR crée un document distinct", sans["id"] != cible)
 
+        print("\n=== RÉSOLUTION DE RÉFÉRENCE (pas de doublon au scan) ===")
+        with keli.connect(db) as c:
+            cas = [("118/MENI", 2), ("007/ANINF/2026", 3), ("31/PR", 4),
+                   ("2197/MEF", 5), ("0432/2026/SGG", 1), ("inexistant/999", None)]
+            resultats = [(ref, keli.find_by_reference(c, ref), attendu)
+                         for ref, attendu in cas]
+        for ref, trouve, attendu in resultats:
+            check(f"« {ref} » → document {trouve}",
+                  trouve == attendu, f"attendu {attendu}")
+        with keli.connect(db) as c:
+            aveugle = keli.find_by_reference(c, "zzz")
+        check("un fragment trop court ne rattache rien", aveugle is None)
+
         print("\n=== DÉCODAGE DES QR (indépendance du générateur) ===")
         check("le module QR n'importe aucune dépendance",
               not any(l.startswith(("import ", "from ")) and "qrcode" in l
@@ -643,11 +681,14 @@ def main():
         check("recherche p95 < 80 ms", p95 < 80, f"{p95:.1f} ms")
 
     finally:
+        # le nettoyage doit avoir lieu même si le banc s'arrête avant le try
+        # (c'est ainsi que des serveurs orphelins s'accumulaient)
         proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait(timeout=5)
         shutil.rmtree(tmp, ignore_errors=True)
 
     print("\n" + "=" * 58)

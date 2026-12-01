@@ -584,6 +584,14 @@ def parse_qr_payload(text: str) -> str | None:
 
 
 def find_by_reference(conn: sqlite3.Connection, ref: str):
+    """Retrouve le document visé par une référence lue dans un QR.
+
+    Trois voies, de la plus stricte à la plus tolérante : le champ
+    `reference`, l'identifiant numérique, puis la référence **citée dans
+    l'intitulé** — c'est le cas courant d'un courrier enregistré sous son
+    objet (« Courrier arrivé n° 0432/2026/SGG ») sans champ dédié. Sans
+    cette dernière voie, le scan d'une liasse créerait un doublon.
+    """
     row = conn.execute("SELECT id FROM records WHERE reference=? AND deleted=0",
                        (ref,)).fetchone()
     if row:
@@ -591,8 +599,29 @@ def find_by_reference(conn: sqlite3.Connection, ref: str):
     if ref.isdigit():
         row = conn.execute("SELECT id FROM records WHERE id=? AND deleted=0",
                            (int(ref),)).fetchone()
-        return row["id"] if row else None
+        if row:
+            return row["id"]
+    # Voie tolérante : la référence peut être noyée dans le champ `reference`
+    # (« Courrier arrivé n° 0432/2026/SGG ») ou dans l'intitulé. On compare
+    # après normalisation (casse, accents, ponctuation), du plus spécifique
+    # au plus général, sans jamais accepter un fragment trop court.
+    cible = _norm_ref(ref)
+    if len(cible) >= 5:
+        candidats = conn.execute(
+            "SELECT id, reference, title, filename FROM records WHERE deleted=0 "
+            "ORDER BY id").fetchall()
+        for critere in ("reference", "title", "filename"):
+            for r in candidats:
+                if cible in _norm_ref(r[critere] or ""):
+                    return r["id"]
     return None
+
+
+def _norm_ref(texte: str) -> str:
+    """Casse, accents et ponctuation neutralisés, séparés par une espace."""
+    t = strip_accents(str(texte)).lower()
+    t = re.sub(r"[^a-z0-9]+", " ", t)
+    return " " + " ".join(t.split()) + " "
 
 
 def scan_payload(filename: str, data: bytes) -> dict | None:
@@ -1178,6 +1207,10 @@ class Handler(BaseHTTPRequestHandler):
         """Compte à l'origine de l'écriture WebDAV (jamais un générique)."""
         return getattr(self, "_dav_user", None) or "webdav"
 
+    def _dav_droit(self, action: str) -> bool:
+        """Droit du compte WebDAV, selon le même barème que le reste."""
+        return auth.can({"role": getattr(self, "_dav_role", "lecteur")}, action)
+
     def _dav_auth_ok(self) -> bool:
         """Authentification HTTP Basic, facultative.
 
@@ -1327,6 +1360,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         if not self._dav_auth_ok():
             return self._dav_denied()
+        if not self._dav_droit("transitioner"):
+            return self._err(403, "supprimer exige au moins le rôle rédacteur")
         try:
             parts = webdav.safe_url_path(urlparse(self.path).path[len("/dav"):])
         except ValueError:
@@ -1354,6 +1389,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_MOVE(self):
         if not self._dav_auth_ok():
             return self._dav_denied()
+        if not self._dav_droit("transitioner"):
+            return self._err(403, "déplacer exige au moins le rôle rédacteur")
         dest_header = self.headers.get("Destination") or ""
         if not dest_header:
             return self._err(400, "en-tête Destination manquant")

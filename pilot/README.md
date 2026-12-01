@@ -9,7 +9,7 @@ Le raisonnement complet est dans [`../docs/ADOPTION_GABON.md`](../docs/ADOPTION_
 
 ```bash
 python3 pilot/app.py            # http://localhost:8080
-python3 pilot/test_pilot.py     # 105 vérifications, ~12 s
+python3 pilot/test_pilot.py     # 114 vérifications, ~7 s
 ```
 
 **Se connecter.** Au premier démarrage, un administrateur est créé : `admin` /
@@ -256,6 +256,9 @@ jeton de session. Le compte à l'origine d'un `PUT` est celui qui apparaît dans
 Le compte `scanner` est un compte à part entière, avec son propre mot de passe tiré au
 hasard et jamais affiché : les dépôts du dossier surveillé restent attribués à l'automate,
 donc distinguables de ceux d'un agent.
+
+Les droits suivent le même barème que le reste : un `lecteur` parcourt les dossiers mais ne
+supprime ni ne déplace rien (403) ; un `rédacteur` peut déposer et réorganiser.
 
 ### La faille qui subsiste, et qu'il faut nommer
 
