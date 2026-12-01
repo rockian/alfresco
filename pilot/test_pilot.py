@@ -27,6 +27,11 @@ spec = importlib.util.spec_from_file_location("keli", APP)
 keli = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(keli)
 
+_spec2 = importlib.util.spec_from_file_location("keli_webdav",
+                                               os.path.join(APP_DIR, "webdav.py"))
+keli_webdav = importlib.util.module_from_spec(_spec2)
+_spec2.loader.exec_module(keli_webdav)
+
 PASS, FAIL = [], []
 
 
@@ -181,6 +186,68 @@ def main():
 
         st, body, _ = http(port, f"/api/records/{pid}/visas")
         check("la chaîne de visas est restituée", len(json.loads(body)["visas"]) == 3)
+
+        print("\n=== WEBDAV : LECTEUR RÉSEAU ===")
+        # OPTIONS : le client apprend les capacités
+        st, body, _ = http(port, "/dav/", "OPTIONS")
+        check("OPTIONS annonce WebDAV", st == 200)
+        st, body, _ = http(port, "/dav/", "PROPFIND",
+                           b"<?xml version='1.0'?><D:propfind xmlns:D='DAV:'><D:prop/></D:propfind>",
+                           {"Depth": "1"})
+        check("PROPFIND liste la racine", st == 207 and b"multistatus" in body)
+        check("les dossiers métier sont présents",
+              "Courrier Arriv".encode() in body and b"Pieces" in body.replace(b"\xc3\xa8", b"e")
+              or b"Comptables" in body)
+        # 5 dossiers métier + le dossier racine lui-même. Un ancien bug
+        # listait TOUS les dossiers à chaque niveau (arborescence plate).
+        nb = body.count(b"<D:collection/>")
+        check("l'arborescence est hiérarchique (pas plate)", nb == 6, f"{nb} collections")
+
+        check("MKCOL crée un sous-dossier",
+              http(port, "/dav/Courrier%20Arriv%C3%A9e/2026", "MKCOL")[0] == 201)
+        # PUT : le Ctrl+S depuis Word
+        contenu = b"Rapport annuel 2026, contenu de test.\n"
+        st, _, _ = http(port, "/dav/Courrier%20Arriv%C3%A9e/rapport.txt", "PUT", contenu)
+        check("PUT dépose un fichier (Ctrl+S)", st == 201)
+        st, body, _ = http(port, "/dav/Courrier%20Arriv%C3%A9e/rapport.txt")
+        check("GET relit le fichier à l'identique", body == contenu)
+        st, _, _ = http(port, "/dav/Courrier%20Arriv%C3%A9e/rapport.txt", "PUT",
+                        b"version 2\n")
+        check("un second PUT crée une nouvelle version", st == 204)
+
+        # garde-fou : verrous des suites bureautiques
+        for lockname in ("~$rapport.docx", ".~lock.notes.odt%23", "~WRL0003.tmp"):
+            st, _, _ = http(port, f"/dav/Courrier%20Arriv%C3%A9e/{lockname}", "PUT", b"x")
+            check(f"le verrou « {lockname} » est refusé", st == 403, f"HTTP {st}")
+
+        # garde-fou : traversée de répertoire
+        st, _, _ = http(port, "/dav/../../etc/passwd", "PROPFIND", b"<D:propfind/>",
+                        {"Depth": "0"})
+        check("la traversée « .. » est refusée", st in (400, 404), f"HTTP {st}")
+
+        # MOVE : ranger sans télécharger/retéléverser
+        st, _, _ = http(port, "/dav/Courrier%20Arriv%C3%A9e/rapport.txt", "MOVE", b"",
+                        {"Destination": f"http://127.0.0.1:{port}/dav/Courrier%20D%C3%A9part/rapport.txt"})
+        check("MOVE déplace le fichier", st == 201)
+        st, _, _ = http(port, "/dav/Courrier%20D%C3%A9part/rapport.txt")
+        check("le fichier est bien au nouvel emplacement", st == 200)
+
+        print("\n=== DOSSIER SURVEILLÉ (scanner) ===")
+        hf = os.path.join(tmp, "hotfolder")
+        os.makedirs(hf, exist_ok=True)
+        check("les verrous Office sont écartés à l'ingestion",
+              keli_webdav.should_ignore("~$doc.docx") and
+              keli_webdav.should_ignore(".~lock.a.odt#") and
+              not keli_webdav.should_ignore("scan.pdf"))
+        p1 = os.path.join(hf, "SCAN_TEST.pdf")
+        with open(p1, "wb") as fh:
+            fh.write(b"scan du bureau d ordre")
+        time.sleep(0.6)
+        check("un fichier frais n'est pas déclaré stable",
+              not keli_webdav.is_stable(p1, min_age=2.0))
+        time.sleep(2.2)
+        check("un fichier achevé est déclaré stable",
+              keli_webdav.is_stable(p1, min_age=1.5))
 
         print("\n=== DÉCODAGE DES QR (indépendance du générateur) ===")
         check("le module QR n'importe aucune dépendance",

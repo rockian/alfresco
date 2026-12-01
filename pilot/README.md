@@ -31,6 +31,8 @@ Python 3.9+ et sa bibliothèque standard suffisent (SQLite FTS5 est compilé ave
 | Bordereau à imprimer (QR de rattachement) | `GET /api/records/{id}/bordereau.pdf` |
 | Page de garde du document certifié | `GET /api/records/{id}/garde.pdf` |
 | Page publique de vérification (cible du QR) | `GET /verifier/{id}` |
+| **WebDAV** : lister, déposer, déplacer | `PROPFIND` `PUT` `GET` `MOVE` `MKCOL` `DELETE` |
+| Arborescence + état du dossier surveillé | `GET /api/arborescence` |
 
 ## Propriétés vérifiées
 
@@ -68,6 +70,38 @@ automatiquement le scan au bon document, sans recherche manuelle ni erreur de cl
 l'identique contre une implémentation de référence sur 24 cas, et décodé par OpenCV) ;
 `pdfgen.py` produit des PDF 1.4 avec texte positionné, WinAnsiEncoding pour le français
 (é è à ç ô œ) et images tramées. Rien à installer, rien à patcher.
+
+## WebDAV + dossier surveillé
+
+Si l'agent doit ouvrir un navigateur, se connecter et chercher un dossier, la GED reste un
+silo. Ces deux briques suppriment le navigateur du quotidien.
+
+**Lecteur réseau.** Le service expose WebDAV 1 et 2 sous `/dav/`. Le dossier apparaît
+dans l'Explorateur Windows (`net use Z: http://serveur:8080/dav`), dans le Finder ou sous
+Linux. L'agent ouvre Word, enregistre avec Ctrl+S dans `Z:` — le fichier est dans la GED,
+versionné et empreinté. Un second enregistrement du même nom crée une nouvelle version au
+lieu d'un doublon.
+
+**Dossier surveillé.** La photocopieuse dépose « Scan vers dossier partagé ». Le veilleur
+ingère automatiquement et range dans « Courrier Arrivée ». Les fichiers traités sont
+déplacés dans `_traite/`, les échecs dans `_echec/` avec le motif — un scanner ne doit
+jamais perdre un document en silence.
+
+**Deux garde-fous que l'on oublie systématiquement :**
+
+1. *Les verrous des suites bureautiques.* `~$rapport.docx`, `.~lock.fichier.odt#`,
+   `~WRL0003.tmp` ne doivent jamais être ingérés. Sans ce filtre, chaque ouverture de
+   document crée une version fantôme et la GED se remplit de bruit. Ces fichiers sont
+   refusés en HTTP 403.
+2. *Les fichiers en cours d'écriture.* On attend que taille et date de modification soient
+   stables, **et** un âge minimal. Sans le second point, un gros fichier écrit lentement
+   mais régulièrement passerait pour stable entre deux lectures rapprochées, et on
+   archiverait un fichier tronqué.
+
+**Sécurité.** Les chemins sont assainis (refus de `..`, des caractères nuls, du double
+décodage). La suppression d'un dossier non vide est refusée. L'authentification HTTP Basic
+est activable par `KELI_DAV_USER` / `KELI_DAV_PASSWORD` ; sans ces variables, l'accès est
+ouvert — c'est un choix de déploiement explicite, à ne pas laisser tel quel en production.
 
 ## Choix de conception, assumés
 

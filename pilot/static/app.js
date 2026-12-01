@@ -15,6 +15,7 @@ document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () 
   $('#' + t.dataset.tab).classList.add('active');
   if (t.dataset.tab === 'tableau') loadDashboard();
   if (t.dataset.tab === 'parapheur') loadParapheur();
+  if (t.dataset.tab === 'reseau') loadReseau();
 }));
 
 const api = async (path, opts = {}) => {
@@ -238,3 +239,31 @@ $('#p-visa-btn').addEventListener('click', async () => {
     loadParapheur();
   } catch (e) { msg.className = 'msg err'; msg.textContent = e.message; }
 });
+
+
+/* ── Lecteur réseau ──────────────────────────────────────── */
+async function loadReseau() {
+  const origin = location.origin;
+  const host = location.hostname;
+  $('#x-win').textContent = 'net use Z: ' + origin + '/dav /persistent:yes';
+  $('#x-mac').textContent = 'Finder → Aller → Se connecter au serveur → ' + origin + '/dav';
+  $('#x-lin').textContent = 'sudo mount -t davfs ' + origin + '/dav /mnt/keli';
+  try {
+    const d = await api('/api/arborescence');
+    const h = d.hotfolder;
+    if (h) {
+      $('#hot-state').innerHTML = [
+        ['État', h.actif ? 'actif' : 'arrêté'],
+        ['Traités', h.traites],
+        ['Échecs', h.echecs],
+      ].map(([k, v]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join('');
+      $('#hot-path').textContent = 'Dossier surveillé : ' + h.chemin;
+    } else {
+      $('#hot-state').innerHTML = '<p class="hint">Veilleur désactivé.</p>';
+    }
+    $('#arbo').innerHTML = d.dossiers.length
+      ? d.dossiers.map((p) => `<div class="branch" style="padding-left:${(p.split('/').length - 1) * 18 + 8}px">
+          📁 ${esc(p)}</div>`).join('')
+      : '<p class="hint">Aucun dossier.</p>';
+  } catch (e) { $('#arbo').innerHTML = '<p class="msg err">' + esc(e.message) + '</p>'; }
+}

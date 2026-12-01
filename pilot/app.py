@@ -38,6 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 import parapheur
+import webdav
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(APP_DIR, "static")
@@ -60,6 +61,7 @@ CREATE TABLE IF NOT EXISTS records (
     status         TEXT NOT NULL DEFAULT 'recu',
     owner          TEXT,
     tags           TEXT,
+    folder_path    TEXT NOT NULL DEFAULT '',
     body           TEXT,
     filename       TEXT,
     sha256         TEXT,
@@ -103,6 +105,12 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_record ON audit(record_id);
 
+CREATE TABLE IF NOT EXISTS folders (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    path       TEXT NOT NULL UNIQUE,        -- ex. "Courrier Arrivée/2026"
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS visas (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     record_id     INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
@@ -135,7 +143,11 @@ TRANSITIONS = {
 
 CLASSIFICATION_ORDER = {"public": 0, "interne": 1, "confidentiel": 2}
 
-_db_lock = threading.Lock()
+# RLock et non Lock : _ingest() détient le verrou et attach_file() le reprend.
+# Avec un Lock simple, on obtenait un interblocage silencieux — le thread du
+# dossier surveillé restait vivant sans jamais rien traiter.
+_db_lock = threading.RLock()
+HOTFOLDER: "webdav.HotFolder | None" = None
 
 
 def now_iso() -> str:
@@ -153,6 +165,12 @@ def init_db(db_path: str) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
     with _db_lock, connect(db_path) as conn:
         conn.executescript(SCHEMA)
+        # migration douce : bases créées avant l'ajout des dossiers
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(records)")}
+        if "folder_path" not in cols:
+            conn.execute("ALTER TABLE records ADD COLUMN folder_path TEXT NOT NULL DEFAULT ''")
+            conn.commit()
+        ensure_root_folders(conn)
 
 
 def strip_accents(text: str) -> str:
@@ -389,6 +407,116 @@ def verify_url(record: dict) -> str:
     return f"https://ged.example.ga/verifier/{record['id']}"
 
 
+# ─────────────────────────────────────────────────── dossiers (WebDAV)
+
+ROOT_FOLDERS = ["Courrier Arrivée", "Courrier Départ", "Pièces Comptables",
+                "Ressources Humaines", "Marchés & Contrats"]
+
+
+def ensure_root_folders(conn: sqlite3.Connection) -> None:
+    ts = now_iso()
+    for name in ROOT_FOLDERS:
+        conn.execute("INSERT OR IGNORE INTO folders(path, created_at) VALUES (?,?)",
+                     (name, ts))
+    conn.commit()
+
+
+def all_folder_paths(conn: sqlite3.Connection) -> list[str]:
+    return [r["path"] for r in conn.execute("SELECT path FROM folders ORDER BY path")]
+
+
+def folder_exists(conn: sqlite3.Connection, path: str) -> bool:
+    return conn.execute("SELECT 1 FROM folders WHERE path=?", (path,)).fetchone() is not None
+
+
+def create_folder(conn: sqlite3.Connection, path: str) -> None:
+    if not path:
+        raise ValueError("chemin vide")
+    parent = os.path.dirname(path).replace("\\", "/")
+    if parent and not folder_exists(conn, parent):
+        raise ValueError(f"le dossier parent « {parent} » n'existe pas")
+    conn.execute("INSERT INTO folders(path, created_at) VALUES (?,?)", (path, now_iso()))
+    conn.commit()
+
+
+def delete_folder(conn: sqlite3.Connection, path: str) -> None:
+    """Refuse la suppression d'un dossier non vide : on ne perd rien par
+    accident depuis un lecteur réseau monté."""
+    if any(p.startswith(path + "/") for p in all_folder_paths(conn)):
+        raise ValueError("le dossier contient des sous-dossiers")
+    n = conn.execute("SELECT COUNT(*) c FROM records WHERE folder_path=? AND deleted=0",
+                     (path,)).fetchone()["c"]
+    if n:
+        raise ValueError(f"le dossier contient {n} document(s)")
+    conn.execute("DELETE FROM folders WHERE path=?", (path,))
+    conn.commit()
+
+
+def ingest_file(conn: sqlite3.Connection, filename: str, data: bytes,
+                folder: str, actor: str = "webdav", title: str | None = None) -> dict:
+    """Crée un document depuis un fichier déposé (WebDAV, dossier surveillé).
+
+    Le titre est dérivé du nom de fichier : c'est ce qui permet de respecter
+    la « règle des 3 champs » — l'utilisateur n'a rien à saisir. Le dossier
+    fournit les métadonnées que l'on aurait autrement demandées à la main.
+    """
+    if not data:
+        raise ValueError("fichier vide")
+    if webdav.should_ignore(filename):
+        raise ValueError("fichier ignoré (verrou ou temporaire)")
+    base = os.path.splitext(os.path.basename(filename))[0]
+    clean_title = (title or base).replace("_", " ").replace("-", " ").strip() or "Sans titre"
+    payload = {
+        "title": clean_title,
+        "reference": None,
+        "doc_type": "courrier",
+        "direction": "arrivee",
+        "classification": "interne",
+        "owner": actor,
+    }
+    record = create_record(conn, payload)
+    conn.execute("UPDATE records SET folder_path=? WHERE id=?", (folder, record["id"]))
+    conn.commit()
+    record = attach_file(conn, record["id"], data, os.path.basename(filename), actor)
+    return record
+
+
+def folder_of(record: dict) -> str:
+    return record.get("folder_path") or ""
+
+
+def dav_entries(conn: sqlite3.Connection, folder: str, name: str = "") -> list[dict]:
+    """Entrées enfant d'un dossier, prêtes pour le Multi-Status."""
+    entries = []
+    prefix = (folder + "/") if folder else ""
+    for p in all_folder_paths(conn):
+        # enfants DIRECTS uniquement : soit « <dossier>/<nom> », soit
+        # « <nom> » à la racine. Le test précédent laissait passer tous les
+        # dossiers à tous les niveaux (arborescence plate).
+        if not p.startswith(prefix):
+            continue
+        reste = p[len(prefix):]
+        if not reste or "/" in reste:
+            continue
+        entries.append({"name": reste, "is_dir": True, "id": None})
+    rows = conn.execute(
+        "SELECT id, filename, title, size_bytes, updated_at, sha256 FROM records "
+        "WHERE folder_path=? AND deleted=0 ORDER BY id", (folder,)).fetchall()
+    for r in rows:
+        fname = r["filename"] or (r["title"] + ".pdf")
+        entries.append({"name": fname, "is_dir": False, "id": r["id"],
+                        "size": r["size_bytes"], "updated_at": r["updated_at"],
+                        "sha256": r["sha256"]})
+    return entries
+
+
+def find_record_in_folder(conn: sqlite3.Connection, folder: str, fname: str):
+    rows = conn.execute(
+        "SELECT id FROM records WHERE folder_path=? AND deleted=0 "
+        "AND (filename=? OR title=?)", (folder, fname, os.path.splitext(fname)[0])).fetchall()
+    return rows[-1]["id"] if rows else None
+
+
 def sync_delta(conn: sqlite3.Connection, since: str, limit: int = 200) -> dict:
     """Synchronisation différentielle : ne transporte que ce qui a changé.
 
@@ -517,6 +645,30 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/" or path.startswith("/static/"):
                 return self._serve_static(path)
+            if path.startswith("/dav"):
+                if not self._dav_auth_ok():
+                    return self._dav_denied()
+                try:
+                    parts = webdav.safe_url_path(path[len("/dav"):])
+                except ValueError:
+                    return self._err(400, "chemin invalide")
+                if not parts:
+                    return self._err(405, "la racine n'est pas téléchargeable")
+                folder, name = "/".join(parts[:-1]), parts[-1]
+                with connect(self.db_path) as conn:
+                    rid = find_record_in_folder(conn, folder, name)
+                    if rid is None:
+                        return self._err(404, "fichier introuvable")
+                    row = conn.execute(
+                        "SELECT b.data, r.filename, r.sha256 FROM blobs b "
+                        "JOIN records r ON r.id=b.record_id WHERE b.record_id=?",
+                        (rid,)).fetchone()
+                    if not row:
+                        return self._err(404, "aucun contenu attaché")
+                    data = bytes(row["data"])
+                return self._send(200, data, ctype=webdav.mime_type(name), extra={
+                    "ETag": '"%s"' % (row["sha256"] or "")[:32],
+                    "Content-Disposition": f'inline; filename="{name}"'})
             if path == "/api/health":
                 return self._json(200, {"statut": "ok", "heure": now_iso()})
             if path == "/api/stats":
@@ -545,6 +697,12 @@ class Handler(BaseHTTPRequestHandler):
                         "SELECT * FROM audit WHERE record_id=? ORDER BY id", (int(m.group(1)),)
                     ).fetchall()
                     return self._json(200, {"piste": [dict(r) for r in rows]})
+            if path == "/api/arborescence":
+                with connect(self.db_path) as conn:
+                    return self._json(200, {
+                        "dossiers": all_folder_paths(conn),
+                        "hotfolder": HOTFOLDER.status() if HOTFOLDER else None,
+                    })
             if path == "/api/parapheur/a-traiter":
                 with connect(self.db_path) as conn:
                     rows = conn.execute(
@@ -666,6 +824,205 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(400, str(exc))
         except Exception as exc:  # pragma: no cover
             return self._err(500, f"erreur interne : {exc}")
+
+    # ── WebDAV ───────────────────────────────────────────────
+    def _dav_href(self, parts: list[str], is_dir: bool) -> str:
+        base = "/dav/" + "/".join(parts)
+        if is_dir and not base.endswith("/"):
+            base += "/"
+        return unquote(base)
+
+    def _dav_resolve(self, parts: list[str], conn) -> tuple[str, str]:
+        """Sépare (dossier, nom). Le dernier segment est l'élément visé."""
+        if not parts:
+            return "", ""
+        return "/".join(parts[:-1]), parts[-1]
+
+    def _dav_auth_ok(self) -> bool:
+        """Authentification HTTP Basic, facultative.
+
+        En l'absence de mot de passe configuré, l'accès est ouvert : c'est un
+        choix de déploiement explicite, pas un oubli. En production, renseigner
+        KELI_DAV_USER / KELI_DAV_PASSWORD.
+        """
+        user = os.environ.get("KELI_DAV_USER")
+        password = os.environ.get("KELI_DAV_PASSWORD")
+        if not user:
+            return True
+        header = self.headers.get("Authorization") or ""
+        if not header.startswith("Basic "):
+            return False
+        try:
+            decoded = base64.b64decode(header[6:]).decode("utf-8")
+        except Exception:
+            return False
+        got_user, _, got_pass = decoded.partition(":")
+        return got_user == user and got_pass == password
+
+    def _dav_denied(self):
+        self._send(401, b"Authentification requise", ctype="text/plain; charset=utf-8",
+                   extra={"WWW-Authenticate": 'Basic realm="KELI"'})
+
+    def do_OPTIONS(self):
+        self.send_response(200)
+        self.send_header("DAV", "1, 2")
+        self.send_header("MS-Author-Via", "DAV")   # indice pour Windows
+        self.send_header("Allow", "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, MOVE")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_PROPFIND(self):
+        if not self._dav_auth_ok():
+            return self._dav_denied()
+        try:
+            parts = webdav.safe_url_path(urlparse(self.path).path[len("/dav"):] if
+                                         urlparse(self.path).path.startswith("/dav") else "")
+        except ValueError:
+            return self._err(400, "chemin invalide")
+        depth, _props = webdav.parse_propfind(self._body())
+        with connect(self.db_path) as conn:
+            folder, name = self._dav_resolve(parts, conn)
+            if name:
+                rid = find_record_in_folder(conn, folder, name)
+                if rid is None and not folder_exists(conn, "/".join(parts)):
+                    return self._err(404, "introuvable")
+                if rid is not None:
+                    rec = get_record(conn, rid)
+                    entry = {"href": self._dav_href(parts, False), "is_dir": False,
+                             "display_name": rec.get("filename") or name,
+                             "size": rec.get("size_bytes", 0),
+                             "mtime": time.time(),
+                             "content_type": webdav.mime_type(name),
+                             "etag": (rec.get("sha256") or "")[:32]}
+                    return self._send(207, webdav.multistatus_xml([entry]),
+                                      ctype="application/xml; charset=utf-8")
+            if not folder_exists(conn, folder) and folder:
+                return self._err(404, "dossier introuvable")
+            entries = []
+            # l'entrée du dossier lui-même : sur un sous-dossier, le href est
+            # déjà correct ; sur la racine, il faut au moins « /dav/ ».
+            entries.append({"href": self._dav_href(parts, True), "is_dir": True,
+                            "display_name": (folder.rsplit("/", 1)[-1] if folder else "KELI"),
+                            "mtime": time.time()})
+            if depth != "0":
+                for child in dav_entries(conn, folder):
+                    child_parts = parts + [child["name"]]
+                    e = {"href": self._dav_href(child_parts, child["is_dir"]),
+                         "is_dir": child["is_dir"], "display_name": child["name"],
+                         "mtime": time.time()}
+                    if not child["is_dir"]:
+                        e["size"] = child.get("size", 0)
+                        e["content_type"] = webdav.mime_type(child["name"])
+                        e["etag"] = (child.get("sha256") or "")[:32]
+                    entries.append(e)
+            return self._send(207, webdav.multistatus_xml(entries),
+                              ctype="application/xml; charset=utf-8")
+
+    def do_MKCOL(self):
+        if not self._dav_auth_ok():
+            return self._dav_denied()
+        try:
+            parts = webdav.safe_url_path(urlparse(self.path).path[len("/dav"):])
+        except ValueError:
+            return self._err(400, "chemin invalide")
+        if not parts:
+            return self._err(405, "racine non modifiable")
+        path = "/".join(parts)
+        with connect(self.db_path) as conn:
+            if folder_exists(conn, path):
+                return self._err(405, "dossier déjà existant")
+            try:
+                create_folder(conn, path)
+            except ValueError as exc:
+                return self._err(409, str(exc))
+        self._send(201, b"", ctype="text/plain")
+
+    def do_PUT(self):
+        if not self._dav_auth_ok():
+            return self._dav_denied()
+        try:
+            parts = webdav.safe_url_path(urlparse(self.path).path[len("/dav"):])
+        except ValueError:
+            return self._err(400, "chemin invalide")
+        if not parts:
+            return self._err(405, "impossible d'écrire la racine")
+        folder, name = "/".join(parts[:-1]), parts[-1]
+        data = self._body()
+        with connect(self.db_path) as conn:
+            if folder and not folder_exists(conn, folder):
+                return self._err(409, f"le dossier « {folder} » n'existe pas")
+            existing = find_record_in_folder(conn, folder, name)
+            try:
+                if existing is not None:
+                    rec = attach_file(conn, existing, data, name, "webdav")
+                    status = 204
+                else:
+                    if webdav.should_ignore(name):
+                        return self._err(403, "fichier ignoré (verrou ou temporaire)")
+                    rec = ingest_file(conn, name, data, folder, "webdav")
+                    status = 201
+            except ValueError as exc:
+                return self._err(400, str(exc))
+            audit(conn, rec["id"], "depot_webdav", "webdav", f"{name} -> /{folder}")
+            conn.commit()
+        self._send(status, b"", ctype="text/plain",
+                   extra={"ETag": '"%s"' % (rec.get("sha256") or "")[:32]})
+
+    def do_DELETE(self):
+        if not self._dav_auth_ok():
+            return self._dav_denied()
+        try:
+            parts = webdav.safe_url_path(urlparse(self.path).path[len("/dav"):])
+        except ValueError:
+            return self._err(400, "chemin invalide")
+        if not parts:
+            return self._err(405, "racine non supprimable")
+        path = "/".join(parts)
+        with connect(self.db_path) as conn:
+            if folder_exists(conn, path):
+                try:
+                    delete_folder(conn, path)
+                except ValueError as exc:
+                    return self._err(409, str(exc))
+                return self._send(204, b"", ctype="text/plain")
+            folder, name = self._dav_resolve(parts, conn)
+            rid = find_record_in_folder(conn, folder, name)
+            if rid is None:
+                return self._err(404, "introuvable")
+            conn.execute("UPDATE records SET deleted=1, updated_at=? WHERE id=?",
+                         (now_iso(), rid))
+            audit(conn, rid, "suppression_webdav", "webdav", name)
+            conn.commit()
+        self._send(204, b"", ctype="text/plain")
+
+    def do_MOVE(self):
+        if not self._dav_auth_ok():
+            return self._dav_denied()
+        dest_header = self.headers.get("Destination") or ""
+        if not dest_header:
+            return self._err(400, "en-tête Destination manquant")
+        try:
+            dest_parts = webdav.safe_url_path(urlparse(dest_header).path[len("/dav"):])
+            parts = webdav.safe_url_path(urlparse(self.path).path[len("/dav"):])
+        except ValueError:
+            return self._err(400, "chemin invalide")
+        if not parts or not dest_parts:
+            return self._err(405, "déplacement de la racine refusé")
+        src_folder, src_name = self._dav_resolve(parts, None)
+        dst_folder, dst_name = self._dav_resolve(dest_parts, None)
+        with connect(self.db_path) as conn:
+            rid = find_record_in_folder(conn, src_folder, src_name)
+            if rid is None:
+                return self._err(404, "introuvable")
+            if dst_folder and not folder_exists(conn, dst_folder):
+                return self._err(409, "dossier de destination inexistant")
+            conn.execute("UPDATE records SET folder_path=?, filename=?, updated_at=?, "
+                         "version=version+1 WHERE id=?",
+                         (dst_folder, dst_name, now_iso(), rid))
+            audit(conn, rid, "deplacement_webdav", "webdav",
+                  f"/{src_folder}/{src_name} -> /{dst_folder}/{dst_name}")
+            conn.commit()
+        self._send(201, b"", ctype="text/plain")
 
     def _page_verification(self, record_id: int):
         """Page publique cible du QR : prouve l'authenticité d'un document."""
@@ -794,6 +1151,24 @@ def main() -> None:
     Handler.db_path = args.db
     Handler.quiet = args.quiet
     seed(args.db, not args.no_demo)
+
+    # dossier surveillé : les scanners déposent, KELI ingère
+    global HOTFOLDER
+    hot_dir = os.environ.get("KELI_HOTFOLDER") or os.path.join(
+        os.path.dirname(os.path.abspath(args.db)), "..", "hotfolder")
+    hot_dir = os.path.abspath(hot_dir)
+    if os.environ.get("KELI_HOTFOLDER_ENABLED", "1") != "0":
+        def _ingest(name, data, source):
+            # pas de verrou ici : ingest_file/attach_file gèrent leur propre
+            # section critique (et _db_lock est réentrant par sécurité).
+            with connect(args.db) as c:
+                rec = ingest_file(c, name, data, "Courrier Arrivée", "scanner")
+                return {"id": rec["id"], "reference": rec["reference"]}
+        HOTFOLDER = webdav.HotFolder(hot_dir, _ingest,
+                                     interval=float(os.environ.get("KELI_HOTFOLDER_INTERVAL", 2.0)))
+        HOTFOLDER.start()
+        print(f"[keli] dossier surveillé : {hot_dir}")
+
     boot_ms = (time.time() - t0) * 1000
 
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)

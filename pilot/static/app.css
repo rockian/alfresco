@@ -71,3 +71,10 @@ footer{text-align:center;color:var(--muted);font-size:11.5px;padding:18px 12px 2
   .statgrid{grid-template-columns:repeat(2,1fr)}
 }
 .doc.selected{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc) inset}
+.xgrid{display:flex;flex-direction:column;gap:8px}
+.xrow{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.xrow b{display:block;font-size:11.5px;color:var(--muted);margin-bottom:4px;
+  text-transform:uppercase;letter-spacing:.05em}
+.xrow code{font-family:var(--mono);font-size:12px;color:var(--acc);word-break:break-all}
+.branch{font-family:var(--mono);font-size:12.5px;color:var(--ink);padding:4px 0;
+  border-bottom:1px solid var(--line)}

@@ -23,6 +23,7 @@
   <button class="tab" data-tab="depot" role="tab">Déposer</button>
   <button class="tab" data-tab="parapheur" role="tab">Parapheur</button>
   <button class="tab" data-tab="tableau" role="tab">Tableau de bord</button>
+  <button class="tab" data-tab="reseau" role="tab">Lecteur réseau</button>
   <button class="tab" data-tab="sync" role="tab">Synchronisation</button>
 </nav>
 
@@ -121,6 +122,32 @@
     <h2>Circuit de validation</h2>
     <p class="hint">Reçu → en traitement → visé → signé → archivé. Chaque étape est journalisée.</p>
     <div id="record-list"></div>
+  </section>
+
+  <!-- LECTEUR RÉSEAU -->
+  <section id="reseau" class="panel">
+    <div class="card">
+      <h2>Monter KELI comme un lecteur réseau</h2>
+      <p class="hint">Inutile d'ouvrir un navigateur : le dossier apparaît dans
+         l'Explorateur Windows ou le Finder. L'agent enregistre depuis Word avec
+         Ctrl+S, exactement comme dans un dossier partagé.</p>
+      <div class="xgrid">
+        <div class="xrow"><b>Windows</b><code id="x-win"></code></div>
+        <div class="xrow"><b>macOS</b><code id="x-mac"></code></div>
+        <div class="xrow"><b>Linux</b><code id="x-lin"></code></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Dossier surveillé (scanner)</h2>
+      <p class="hint">La photocopieuse dépose « Scan vers dossier partagé ».
+         KELI ingère automatiquement et range dans « Courrier Arrivée ».</p>
+      <div id="hot-state" class="statgrid"></div>
+      <p id="hot-path" class="mono"></p>
+    </div>
+    <div class="card">
+      <h2>Arborescence</h2>
+      <div id="arbo"></div>
+    </div>
   </section>
 
   <!-- SYNCHRONISATION -->
