@@ -8,6 +8,7 @@ Aucune dépendance : uniquement la bibliothèque standard.
 """
 import hashlib
 import importlib.util
+import random
 import json
 import os
 import shutil
@@ -31,6 +32,16 @@ _spec2 = importlib.util.spec_from_file_location("keli_webdav",
                                                os.path.join(APP_DIR, "webdav.py"))
 keli_webdav = importlib.util.module_from_spec(_spec2)
 _spec2.loader.exec_module(keli_webdav)
+
+_spec3 = importlib.util.spec_from_file_location("keli_qr",
+                                               os.path.join(APP_DIR, "qr.py"))
+keli_qr = importlib.util.module_from_spec(_spec3)
+_spec3.loader.exec_module(keli_qr)
+
+_spec4 = importlib.util.spec_from_file_location("keli_qrdecode",
+                                               os.path.join(APP_DIR, "qrdecode.py"))
+keli_qrdecode = importlib.util.module_from_spec(_spec4)
+_spec4.loader.exec_module(keli_qrdecode)
 
 PASS, FAIL = [], []
 
@@ -248,6 +259,92 @@ def main():
         time.sleep(2.2)
         check("un fichier achevé est déclaré stable",
               keli_webdav.is_stable(p1, min_age=1.5))
+
+        print("\n=== DÉCODEUR QR : SCAN ENTRANT ===")
+        # 1. décodage matriciel direct (encodeur -> décodeur)
+        for text, lvl in [("A", "L"), ("KELI-2026-000042", "M"),
+                          ("Courrier arrivé n° 0432/2026/SGG", "L")]:
+            code = keli_qr.QRCode.encode(text, lvl)
+            check(f"décodage matriciel {lvl} {text[:22]!r}",
+                  keli_qrdecode.decode_matrix(code.matrix) == text)
+
+        # 2. correction d'erreurs : un scan est toujours imparfait
+        stream = keli_qr._interleave(
+            keli_qr._encode_data(b"CORRECTION", 2, "M"), 2, "M")
+        ec = keli_qr.BLOCKS[2]["M"][0]
+        corrompu = stream[:]
+        random.seed(7)
+        for pos in random.sample(range(len(corrompu)), max(1, ec // 4)):
+            corrompu[pos] ^= random.randint(1, 255)
+        check(f"Reed-Solomon corrige {max(1, ec // 4)} erreur(s)",
+              keli_qrdecode.rs_correct(corrompu, ec) == stream)
+        check("les syndromes d'un mot valide sont nuls",
+              not any(keli_qrdecode.rs_syndromes(stream, ec)))
+
+        # 3. décodage depuis une image (détection des repères + échantillonnage)
+        import struct as _struct
+        import zlib as _zlib
+
+        def _png(path, lum):
+            h, w = len(lum), len(lum[0])
+            raw = b"".join(b"\x00" + bytes(r) for r in lum)
+            def ch(t, d):
+                c = t + d
+                return (_struct.pack(">I", len(d)) + c +
+                        _struct.pack(">I", _zlib.crc32(c) & 0xFFFFFFFF))
+            with open(path, "wb") as fh:
+                fh.write(b"\x89PNG\r\n\x1a\n" +
+                         ch(b"IHDR", _struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0)) +
+                         ch(b"IDAT", _zlib.compress(raw, 9)) + ch(b"IEND", b""))
+            return path
+
+        code = keli_qr.QRCode.encode("KELI|KELI-2026-000042|9f2a1c3d", "M")
+        lum = [[0 if p else 255 for p in r] for r in code.place_on_canvas(8, quiet=4)]
+        chemin = _png(os.path.join(tmp, "scan.png"), lum)
+        check("détection des 3 repères dans une image",
+              len(keli_qrdecode._cluster(
+                  keli_qrdecode._candidate_centers(keli_qrdecode.binarize(lum)))) >= 3)
+        with open(chemin, "rb") as fh:
+            check("décodage depuis un fichier PNG",
+                  keli_qrdecode.decode_png(fh.read()) == "KELI|KELI-2026-000042|9f2a1c3d")
+
+        # 4. rattachement : le scan rejoint le document au lieu de le dupliquer
+        _, body, _ = http(port, "/api/records", "POST",
+                          json.dumps({"title": "Liasse à signer",
+                                      "reference": "TEST-QR-001"}).encode(),
+                          {"Content-Type": "application/json"})
+        cible = json.loads(body)["id"]
+        _, avant, _ = http(port, "/api/records")
+        n_avant = len(json.loads(avant)["resultats"])
+
+        code2 = keli_qr.QRCode.encode("KELI|TEST-QR-001|abc123", "M")
+        lum2 = [[0 if p else 255 for p in r] for r in code2.place_on_canvas(8, quiet=4)]
+        chemin2 = _png(os.path.join(tmp, "liasse_signee.png"), lum2)
+        with open(chemin2, "rb") as fh:
+            brut = fh.read()
+
+        rep = keli.ingest_scan(keli.connect(db), "liasse_signee.png", brut,
+                               "Courrier Arrivée", "scanner")
+        check("le scan est rattaché au bon document",
+              rep["id"] == cible and
+              rep.get("_rattachement", {}).get("reference") == "TEST-QR-001")
+
+        _, apres, _ = http(port, "/api/records")
+        n_apres = len(json.loads(apres)["resultats"])
+        check("aucun doublon n'est créé", n_apres == n_avant, f"{n_avant} -> {n_apres}")
+
+        _, visas_body, _ = http(port, f"/api/records/{cible}/visas")
+        visas = json.loads(visas_body)["visas"]
+        check("un visa papier est consigné au retour de liasse",
+              any(v["type_visa"] == "papier" for v in visas))
+
+        # un scan SANS QR doit, lui, créer un nouveau document
+        chemin3 = _png(os.path.join(tmp, "scan_sans_qr.png"),
+                       [[255] * 40 for _ in range(40)])
+        with open(chemin3, "rb") as fh:
+            sans = keli.ingest_scan(keli.connect(db), "vierge.png", fh.read(),
+                                    "Courrier Arrivée", "scanner")
+        check("un scan sans QR crée un document distinct", sans["id"] != cible)
 
         print("\n=== DÉCODAGE DES QR (indépendance du générateur) ===")
         check("le module QR n'importe aucune dépendance",

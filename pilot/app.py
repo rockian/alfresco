@@ -39,6 +39,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import parapheur
 import webdav
+import qrdecode
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(APP_DIR, "static")
@@ -515,6 +516,87 @@ def find_record_in_folder(conn: sqlite3.Connection, folder: str, fname: str):
         "SELECT id FROM records WHERE folder_path=? AND deleted=0 "
         "AND (filename=? OR title=?)", (folder, fname, os.path.splitext(fname)[0])).fetchall()
     return rows[-1]["id"] if rows else None
+
+
+# ─────────────────────────────────── rattachement par QR (scan entrant)
+
+def parse_qr_payload(text: str) -> str | None:
+    """Extrait la référence d'un contenu de QR.
+
+    Le bordereau encode « KELI|<référence>|<empreinte tronquée> ». On accepte
+    aussi une URL de vérification, au cas où le QR viendrait d'une autre
+    source.
+    """
+    text = (text or "").strip()
+    if text.startswith("KELI|"):
+        parts = text.split("|")
+        return parts[1] if len(parts) > 1 else None
+    m = re.search(r"/verifier/(\d+)", text)
+    return m.group(1) if m else None
+
+
+def find_by_reference(conn: sqlite3.Connection, ref: str):
+    row = conn.execute("SELECT id FROM records WHERE reference=? AND deleted=0",
+                       (ref,)).fetchone()
+    if row:
+        return row["id"]
+    if ref.isdigit():
+        row = conn.execute("SELECT id FROM records WHERE id=? AND deleted=0",
+                           (int(ref),)).fetchone()
+        return row["id"] if row else None
+    return None
+
+
+def scan_payload(filename: str, data: bytes) -> dict | None:
+    """Tente de lire un QR dans un fichier scanné. Renvoie None si absent.
+
+    On ne décode QUE le PNG : c'est ce que produisent les scanners en mode
+    « Scan vers dossier », et les images multipages (TIFF, PDF) demanderaient
+    un décodeur supplémentaires. Ne pas prétendre couvrir ce qu'on ne couvre
+    pas fait partie de la fiabilité.
+    """
+    if not filename.lower().endswith(".png"):
+        return None
+    try:
+        texte = qrdecode.decode_png(data)
+    except Exception:
+        return None
+    if not texte:
+        return None
+    ref = parse_qr_payload(texte)
+    if not ref:
+        return None
+    return {"qr": texte, "reference": ref}
+
+
+def ingest_scan(conn: sqlite3.Connection, filename: str, data: bytes,
+                folder: str, actor: str = "scanner") -> dict:
+    """Ingère un scan : rattache au document d'origine si un QR est lisible.
+
+    Sans QR : comportement normal (nouveau document).
+    Avec QR : le scan devient une NOUVELLE VERSION du document visé, et un
+    visa « papier » y est consigné — c'est exactement le retour de la liasse
+    signée à l'encre. On évite ainsi le doublon que produirait un import naïf.
+    """
+    info = scan_payload(filename, data)
+    if info:
+        rid = find_by_reference(conn, info["reference"])
+        if rid is not None:
+            rec = attach_file(conn, rid, data, filename, actor)
+            audit(conn, rid, "scan_rattache", actor,
+                  f"QR lu : {info['qr'][:48]} — scan rattaché automatiquement")
+            add_visa(conn, rid, {
+                "role": "viseur",
+                "signer_name": "Signature manuscrite (scan)",
+                "signer_title": "Retour de liasse signée",
+                "type_visa": "papier",
+                "commentaire": f"rattaché par QR depuis {filename}",
+            })
+            rec = get_record(conn, rid)
+            rec["_rattachement"] = {"reference": info["reference"], "qr": info["qr"]}
+            return rec
+    rec = ingest_file(conn, filename, data, folder, actor)
+    return rec
 
 
 def sync_delta(conn: sqlite3.Connection, since: str, limit: int = 200) -> dict:
@@ -1162,8 +1244,9 @@ def main() -> None:
             # pas de verrou ici : ingest_file/attach_file gèrent leur propre
             # section critique (et _db_lock est réentrant par sécurité).
             with connect(args.db) as c:
-                rec = ingest_file(c, name, data, "Courrier Arrivée", "scanner")
-                return {"id": rec["id"], "reference": rec["reference"]}
+                rec = ingest_scan(c, name, data, "Courrier Arrivée", "scanner")
+                return {"id": rec["id"], "reference": rec["reference"],
+                        "rattache": rec.get("_rattachement")}
         HOTFOLDER = webdav.HotFolder(hot_dir, _ingest,
                                      interval=float(os.environ.get("KELI_HOTFOLDER_INTERVAL", 2.0)))
         HOTFOLDER.start()

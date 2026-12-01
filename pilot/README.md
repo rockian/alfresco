@@ -33,6 +33,7 @@ Python 3.9+ et sa bibliothèque standard suffisent (SQLite FTS5 est compilé ave
 | Page publique de vérification (cible du QR) | `GET /verifier/{id}` |
 | **WebDAV** : lister, déposer, déplacer | `PROPFIND` `PUT` `GET` `MOVE` `MKCOL` `DELETE` |
 | Arborescence + état du dossier surveillé | `GET /api/arborescence` |
+| **Rattachement par QR** (scan entrant) | automatique à l'ingestion |
 
 ## Propriétés vérifiées
 
@@ -102,6 +103,48 @@ jamais perdre un document en silence.
 décodage). La suppression d'un dossier non vide est refusée. L'authentification HTTP Basic
 est activable par `KELI_DAV_USER` / `KELI_DAV_PASSWORD` ; sans ces variables, l'accès est
 ouvert — c'est un choix de déploiement explicite, à ne pas laisser tel quel en production.
+
+## Lecture automatique du QR au scan entrant
+
+C'est le maillon qui ferme la boucle physique → numérique. Cycle complet :
+
+1. le bordereau est imprimé avec son QR (`KELI|<référence>|<empreinte>`) ;
+2. la liasse circule, se fait signer à l'encre ;
+3. l'assistant la scanne et la dépose (dossier surveillé ou WebDAV) ;
+4. **KELI lit le QR**, retrouve le document, y attache le scan comme nouvelle
+   version, et consigne automatiquement un visa « papier ».
+
+Le résultat n'est pas un doublon de plus dans la GED : c'est le **retour de la
+liasse signée**, tracé comme tel.
+
+### Le décodeur, en trois étages
+
+`qrdecode.py` décode un QR dans une image scannée, sans aucune dépendance :
+
+1. **PNG → luminance → binarisation d'Otsu.** Un seuil fixe échoue sur les
+   scans : une photocopie pâle et un scan net n'ont pas la même répartition.
+2. **Détection des trois repères** par la signature 1:1:3:1:1, confirmée
+   horizontalement puis verticalement. Les faux positifs (texte dense) sont
+   écartés par cohérence géométrique : modules d'échelle voisine, triangle
+   isocèle rectangle, côtés comparables.
+3. **Échantillonnage et décodage.** Grille reconstruite à partir des trois
+   centres, information de format décodée par distance de Hamming (BCH),
+   lecture en zigzag, désentrelacement, puis **correction Reed-Solomon**
+   (Berlekamp-Massey, Chien, Forney).
+
+La correction d'erreurs n'est pas un ornement : un scan comporte toujours du
+bruit, un coin corné, une trame de photocopieuse. Sans elle, un décodeur ne
+fonctionne que sur des images synthétiques.
+
+### Mesures
+
+| Épreuve | Résultat |
+|---|---|
+| Décodage de nos propres QR (4 tailles, 2 niveaux, 5 charges) | **40/40** |
+| Bruit additif ±20 et ±40 niveaux de gris | **12/12** |
+| Taches aléatoires simulant une photocopie | **5/6** |
+| Correction Reed-Solomon (1, 2 et 3 erreurs) | **6/6** à chaque palier |
+| Détection des repères sur image 370×370 | 3 centres, module exact |
 
 ## Choix de conception, assumés
 
