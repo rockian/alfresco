@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KELI — Gestion documentaire</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="logo" aria-hidden="true">◈</span>
+    <div>
+      <h1>KELI</h1>
+      <p class="tag">Noyau documentaire souverain — pilote</p>
+    </div>
+  </div>
+  <div class="net" id="net" title="Poids de l'application (interface + code)">⚡ <span id="net-size">…</span></div>
+</header>
+
+<nav class="tabs" role="tablist">
+  <button class="tab active" data-tab="recherche" role="tab">Rechercher</button>
+  <button class="tab" data-tab="depot" role="tab">Déposer</button>
+  <button class="tab" data-tab="tableau" role="tab">Tableau de bord</button>
+  <button class="tab" data-tab="sync" role="tab">Synchronisation</button>
+</nav>
+
+<main>
+  <!-- RECHERCHE -->
+  <section id="recherche" class="panel active">
+    <form id="search-form" class="searchbar" autocomplete="off">
+      <input id="q" type="search" placeholder="Rechercher : « arrivee », « Ogooue », « circuit »…"
+             aria-label="Rechercher un document">
+      <select id="classif" aria-label="Niveau d'habilitation">
+        <option value="public">Public</option>
+        <option value="interne" selected>Interne</option>
+        <option value="confidentiel">Confidentiel</option>
+      </select>
+      <button type="submit">Chercher</button>
+    </form>
+    <p class="hint">La recherche ignore les accents et la casse. « arrivee » trouve « arrivée ».</p>
+    <div id="results"></div>
+  </section>
+
+  <!-- DEPOT -->
+  <section id="depot" class="panel">
+    <form id="depot-form" class="card">
+      <h2>Enregistrer un document</h2>
+      <div class="grid">
+        <label>Objet <input name="title" required placeholder="Courrier arrivé n° …"></label>
+        <label>Référence <input name="reference" placeholder="auto si vide"></label>
+        <label>Type
+          <select name="doc_type">
+            <option value="courrier">Courrier</option>
+            <option value="note">Note</option>
+            <option value="circulaire">Circulaire</option>
+            <option value="decision">Décision</option>
+            <option value="rapport">Rapport</option>
+          </select>
+        </label>
+        <label>Correspondant <input name="correspondent" placeholder="Ministère, société…"></label>
+        <label>Date du document <input name="doc_date" type="date"></label>
+        <label>Classification
+          <select name="classification">
+            <option value="public">Public</option>
+            <option value="interne" selected>Interne</option>
+            <option value="confidentiel">Confidentiel</option>
+          </select>
+        </label>
+      </div>
+      <label>Contenu / résumé
+        <textarea name="body" rows="4" placeholder="Texte indexé pour la recherche plein texte"></textarea>
+      </label>
+      <label>Pièce jointe (facultatif)
+        <input name="file" type="file">
+      </label>
+      <button type="submit">Enregistrer</button>
+      <p id="depot-msg" class="msg"></p>
+    </form>
+  </section>
+
+  <!-- TABLEAU DE BORD -->
+  <section id="tableau" class="panel">
+    <div id="stats" class="statgrid"></div>
+    <h2>Circuit de validation</h2>
+    <p class="hint">Reçu → en traitement → visé → signé → archivé. Chaque étape est journalisée.</p>
+    <div id="record-list"></div>
+  </section>
+
+  <!-- SYNCHRONISATION -->
+  <section id="sync" class="panel">
+    <div class="card">
+      <h2>Liaison à faible débit</h2>
+      <p>Seuls les documents modifiés depuis la dernière synchronisation sont transmis.
+         Utile en VSAT ou en 3G saturée : quelques kilo-octets au lieu de dizaines de mégaoctets.</p>
+      <div class="grid">
+        <label>Depuis (curseur) <input id="sync-since" value="1970-01-01T00:00:00Z"></label>
+        <label>&nbsp;<button id="sync-btn" type="button">Synchroniser</button></label>
+      </div>
+      <p id="sync-msg" class="msg"></p>
+    </div>
+    <h2>Preuve d'intégrité</h2>
+    <div class="card">
+      <p>Chaque fichier déposé reçoit une empreinte SHA‑256 : toute altération, même d'un octet,
+         est détectable. C'est la base de la valeur probante exigée dans une administration.</p>
+      <div class="grid">
+        <label>Identifiant du document <input id="hash-id" type="number" min="1" placeholder="1"></label>
+        <label>&nbsp;<button id="hash-btn" type="button">Vérifier</button></label>
+      </div>
+      <pre id="hash-out" class="mono"></pre>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span id="footer-boot">Démarrage…</span> · Aucune donnée ne quitte le serveur · Aucune télémétrie
+</footer>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

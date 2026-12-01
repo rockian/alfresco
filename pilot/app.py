@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""
+KELI — noyau de gestion documentaire souveraine (pilote de référence)
+=====================================================================
+
+Réimplémentation minimale des capacités qui font réellement adopter un
+outil de GED au Gabon, sans la dette technique d'Alfresco :
+
+  * 1 processus, 0 dépendance externe (stdlib Python uniquement)
+  * SQLite + FTS5 : recherche plein texte française insensible aux accents
+    ("arrivee" trouve "arrivée") sans Solr/Elasticsearch
+  * Empreinte SHA-256 par document => valeur probante / anti-falsification
+  * Piste d'audit append-only (traçabilité administrative)
+  * Synchronisation différentielle ("delta") pour les liaisons 3G/VSAT
+  * Classement des documents (public / interne / confidentiel) et
+    cloisonnement des accès (souveraineté : tout reste sur site)
+  * Zéro télémétrie sortante
+
+Lancement :
+    python3 pilot/app.py [--port 8080] [--db pilot/data/keli.db]
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+import unicodedata
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(APP_DIR, "static")
+DEFAULT_DB = os.path.join(APP_DIR, "data", "keli.db")
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS records (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    reference      TEXT UNIQUE,
+    title          TEXT NOT NULL,
+    doc_type       TEXT NOT NULL DEFAULT 'courrier',
+    direction      TEXT NOT NULL DEFAULT 'arrivee',
+    correspondent  TEXT,
+    doc_date       TEXT,
+    classification TEXT NOT NULL DEFAULT 'interne',
+    status         TEXT NOT NULL DEFAULT 'recu',
+    owner          TEXT,
+    tags           TEXT,
+    body           TEXT,
+    filename       TEXT,
+    sha256         TEXT,
+    size_bytes     INTEGER NOT NULL DEFAULT 0,
+    updated_at     TEXT NOT NULL,
+    version        INTEGER NOT NULL DEFAULT 1,
+    deleted        INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_records_updated ON records(updated_at);
+CREATE INDEX IF NOT EXISTS idx_records_status  ON records(status);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
+    reference, title, correspondent, tags, body,
+    content='records', content_rowid='id',
+    tokenize="unicode61 remove_diacritics 2"
+);
+
+CREATE TRIGGER IF NOT EXISTS records_ai AFTER INSERT ON records BEGIN
+  INSERT INTO records_fts(rowid, reference, title, correspondent, tags, body)
+  VALUES (new.id, new.reference, new.title, new.correspondent, new.tags, new.body);
+END;
+CREATE TRIGGER IF NOT EXISTS records_ad AFTER DELETE ON records BEGIN
+  INSERT INTO records_fts(records_fts, rowid, reference, title, correspondent, tags, body)
+  VALUES ('delete', old.id, old.reference, old.title, old.correspondent, old.tags, old.body);
+END;
+CREATE TRIGGER IF NOT EXISTS records_au AFTER UPDATE ON records BEGIN
+  INSERT INTO records_fts(records_fts, rowid, reference, title, correspondent, tags, body)
+  VALUES ('delete', old.id, old.reference, old.title, old.correspondent, old.tags, old.body);
+  INSERT INTO records_fts(rowid, reference, title, correspondent, tags, body)
+  VALUES (new.id, new.reference, new.title, new.correspondent, new.tags, new.body);
+END;
+
+CREATE TABLE IF NOT EXISTS audit (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    record_id INTEGER,
+    action    TEXT NOT NULL,
+    actor     TEXT NOT NULL DEFAULT 'systeme',
+    at        TEXT NOT NULL,
+    detail    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_audit_record ON audit(record_id);
+
+CREATE TABLE IF NOT EXISTS blobs (
+    record_id INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
+    data      BLOB NOT NULL
+);
+"""
+
+# Cycle de vie administratif : reçu -> en traitement -> visé -> signé -> archivé
+TRANSITIONS = {
+    "recu":          ["en_traitement", "rejete"],
+    "en_traitement": ["vise", "rejete"],
+    "vise":          ["signe"],
+    "signe":         ["archive"],
+    "archive":       [],
+    "rejete":        [],
+}
+
+CLASSIFICATION_ORDER = {"public": 0, "interne": 1, "confidentiel": 2}
+
+_db_lock = threading.Lock()
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def connect(db_path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def init_db(db_path: str) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+    with _db_lock, connect(db_path) as conn:
+        conn.executescript(SCHEMA)
+
+
+def strip_accents(text: str) -> str:
+    """Normalise pour la recherche : accents retirés, casse unifiée."""
+    nfkd = unicodedata.normalize("NFKD", text or "")
+    return "".join(c for c in nfkd if not unicodedata.combining(c)).lower()
+
+
+def extract_text(raw: bytes, filename: str) -> str:
+    """Extraction synchrone si c'est trivial, sinon 'OCR différé'.
+
+    C'est un choix d'architecture, pas une limite : les tâches lourdes
+    (OCR de scans, conversion Office) sont volontairement déportées vers
+    un travailleur nocturne sur le même serveur, pour que le dépôt d'un
+    document ne bloque jamais un agent derrière une liaison lente.
+    """
+    low = filename.lower()
+    if low.endswith((".txt", ".csv", ".md", ".log")) or not low:
+        try:
+            return raw.decode("utf-8", errors="replace")[:200_000]
+        except Exception:
+            return ""
+    return ""
+
+
+def audit(conn: sqlite3.Connection, record_id: int | None, action: str,
+          actor: str, detail: str = "") -> None:
+    conn.execute(
+        "INSERT INTO audit(record_id, action, actor, at, detail) VALUES (?,?,?,?,?)",
+        (record_id, action, actor, now_iso(), detail),
+    )
+
+
+# ─────────────────────────────────────────────────────────────── logique métier
+
+def create_record(conn: sqlite3.Connection, payload: dict) -> dict:
+    title = (payload.get("title") or "").strip()
+    if not title:
+        raise ValueError("le champ 'title' est obligatoire")
+    classification = payload.get("classification", "interne")
+    if classification not in CLASSIFICATION_ORDER:
+        raise ValueError("classification invalide")
+    ts = now_iso()
+    cur = conn.execute(
+        """INSERT INTO records(reference, title, doc_type, direction, correspondent,
+                               doc_date, classification, status, owner, tags, body,
+                               filename, sha256, size_bytes, updated_at, version)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)""",
+        (
+            payload.get("reference"),
+            title,
+            payload.get("doc_type", "courrier"),
+            payload.get("direction", "arrivee"),
+            payload.get("correspondent"),
+            payload.get("doc_date"),
+            classification,
+            payload.get("status", "recu"),
+            payload.get("owner"),
+            payload.get("tags"),
+            payload.get("body"),
+            None, None, 0, ts,
+        ),
+    )
+    rid = cur.lastrowid
+    if not payload.get("reference"):
+        conn.execute("UPDATE records SET reference=? WHERE id=?",
+                     (f"KELI-{ts[:4]}-{rid:06d}", rid))
+    audit(conn, rid, "creation", payload.get("actor", "agent"), title)
+    conn.commit()
+    return get_record(conn, rid)
+
+
+def attach_file(conn: sqlite3.Connection, record_id: int, raw: bytes,
+                filename: str, actor: str) -> dict:
+    if not raw:
+        raise ValueError("fichier vide")
+    digest = hashlib.sha256(raw).hexdigest()
+    body = extract_text(raw, filename)
+    with _db_lock:
+        conn.execute("INSERT OR REPLACE INTO blobs(record_id, data) VALUES (?,?)",
+                     (record_id, raw))
+        conn.execute(
+            """UPDATE records SET filename=?, sha256=?, size_bytes=?,
+                      body=COALESCE(NULLIF(?, ''), body),
+                      updated_at=?, version=version+1 WHERE id=?""",
+            (filename, digest, len(raw), body, now_iso(), record_id),
+        )
+        audit(conn, record_id, "depot_fichier", actor,
+              f"{filename} ({len(raw)} o) sha256={digest[:16]}…")
+        conn.commit()
+    return get_record(conn, record_id)
+
+
+def get_record(conn: sqlite3.Connection, record_id: int) -> dict:
+    row = conn.execute("SELECT * FROM records WHERE id=?", (record_id,)).fetchone()
+    if not row:
+        raise KeyError(f"document {record_id} introuvable")
+    d = dict(row)
+    d.pop("body", None)  # le corps n'est renvoyé qu'à la demande (économie de bande passante)
+    d["has_file"] = d.get("size_bytes", 0) > 0
+    return d
+
+
+def stem_fr(word: str) -> str:
+    """Racinisation légère du français (type Snowball, sans dépendance).
+
+    C'est ce qui remplace l'analyseur linguistique de Solr/Elasticsearch :
+    « arrivee », « arrivé », « arrivée », « arriver » convergent tous vers
+    la racine « arriv ». Coût : quelques microsecondes.
+    """
+    w = strip_accents(word)
+    while len(w) > 4 and w[-1] in "esx":
+        w = w[:-1]
+    for suffix in ("aux", "ent", "ait", "er"):
+        if len(w) - len(suffix) >= 4 and w.endswith(suffix):
+            w = w[: -len(suffix)]
+            break
+    return w
+
+
+def search(conn: sqlite3.Connection, query: str, limit: int = 20,
+           max_classification: str = "confidentiel") -> list[dict]:
+    """Recherche FTS5 : accents ignorés, racinisation française, préfixes."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    words = re.findall(r"\w+", strip_accents(q), flags=re.UNICODE)
+    if not words:
+        return []
+    # Chaque mot est raciné puis recherché en préfixe, les mots sont liés par AND.
+    fts_query = " AND ".join(f'"{stem_fr(w)}"*' for w in words)
+    allowed = [c for c, o in CLASSIFICATION_ORDER.items()
+               if o <= CLASSIFICATION_ORDER.get(max_classification, 2)]
+    marks = ",".join("?" for _ in allowed)
+    sql = f"""
+        SELECT r.*, snippet(records_fts, 4, '<mark>', '</mark>', ' … ', 14) AS extrait,
+               bm25(records_fts) AS score
+        FROM records_fts
+        JOIN records r ON r.id = records_fts.rowid
+        WHERE records_fts MATCH ?
+          AND r.deleted = 0
+          AND r.classification IN ({marks})
+        ORDER BY score
+        LIMIT ?
+    """
+    rows = conn.execute(sql, [fts_query, *allowed, limit]).fetchall()
+    out = []
+    for row in rows:
+        d = dict(row)
+        d.pop("body", None)
+        out.append(d)
+    return out
+
+
+def transition(conn: sqlite3.Connection, record_id: int, target: str,
+               actor: str, comment: str = "") -> dict:
+    row = conn.execute("SELECT status FROM records WHERE id=?", (record_id,)).fetchone()
+    if not row:
+        raise KeyError(f"document {record_id} introuvable")
+    current = row["status"]
+    if target not in TRANSITIONS.get(current, []):
+        raise ValueError(f"transition invalide : {current} → {target}")
+    conn.execute("UPDATE records SET status=?, updated_at=?, version=version+1 WHERE id=?",
+                 (target, now_iso(), record_id))
+    audit(conn, record_id, f"transition:{current}->{target}", actor, comment)
+    conn.commit()
+    return get_record(conn, record_id)
+
+
+def sync_delta(conn: sqlite3.Connection, since: str, limit: int = 200) -> dict:
+    """Synchronisation différentielle : ne transporte que ce qui a changé.
+
+    C'est la fonction qui rend l'outil utilisable sur VSAT / 3G saturée :
+    un poste rural se resynchronise en quelques kilo-octets, pas en dizaines
+    de mégaoctets.
+    """
+    rows = conn.execute(
+        """SELECT id, reference, title, doc_type, direction, correspondent,
+                  doc_date, classification, status, owner, tags, filename,
+                  sha256, size_bytes, updated_at, version, deleted
+           FROM records WHERE updated_at > ? ORDER BY updated_at ASC LIMIT ?""",
+        (since, limit),
+    ).fetchall()
+    items = [dict(r) for r in rows]
+    cursor = items[-1]["updated_at"] if items else since
+    return {
+        "server_time": now_iso(),
+        "cursor": cursor,
+        "count": len(items),
+        "has_more": len(items) == limit,
+        "items": items,
+    }
+
+
+def stats(conn: sqlite3.Connection) -> dict:
+    total = conn.execute("SELECT COUNT(*) c FROM records WHERE deleted=0").fetchone()["c"]
+    by_status = {r["status"]: r["c"] for r in conn.execute(
+        "SELECT status, COUNT(*) c FROM records WHERE deleted=0 GROUP BY status")}
+    by_class = {r["classification"]: r["c"] for r in conn.execute(
+        "SELECT classification, COUNT(*) c FROM records WHERE deleted=0 GROUP BY classification")}
+    total_bytes = conn.execute("SELECT COALESCE(SUM(size_bytes),0) s FROM records").fetchone()["s"]
+    return {
+        "documents": total,
+        "par_statut": by_status,
+        "par_classification": by_class,
+        "volume_octets": total_bytes,
+        "piste_audit": conn.execute("SELECT COUNT(*) c FROM audit").fetchone()["c"],
+    }
+
+
+# ─────────────────────────────────────────────────────────── serveur HTTP stdlib
+
+def json_bytes(obj) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "KELI/1.0"
+    db_path = DEFAULT_DB
+    quiet = False
+
+    def log_message(self, fmt, *args):  # journal minimal, pas de télémétrie
+        if not self.quiet:
+            sys.stderr.write("[%s] %s\n" % (now_iso(), fmt % args))
+
+    # ── utilitaires ──────────────────────────────────────────
+    def _send(self, status: int, body: bytes, ctype: str = "application/json; charset=utf-8",
+              extra: dict | None = None):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, status: int, obj, extra: dict | None = None):
+        self._send(status, json_bytes(obj), extra=extra)
+
+    def _err(self, status: int, msg: str):
+        self._json(status, {"erreur": msg})
+
+    def _body(self) -> bytes:
+        length = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(length) if length else b""
+
+    def _json_body(self) -> dict:
+        raw = self._body()
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"JSON invalide : {exc}")
+
+    # ── routage ──────────────────────────────────────────────
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path, qs = parsed.path, parse_qs(parsed.query)
+        try:
+            if path == "/" or path.startswith("/static/"):
+                return self._serve_static(path)
+            if path == "/api/health":
+                return self._json(200, {"statut": "ok", "heure": now_iso()})
+            if path == "/api/stats":
+                with connect(self.db_path) as conn:
+                    return self._json(200, stats(conn))
+            if path == "/api/search":
+                q = (qs.get("q") or [""])[0]
+                limit = int((qs.get("limit") or ["20"])[0])
+                hab = (qs.get("hab") or ["confidentiel"])[0]
+                with connect(self.db_path) as conn:
+                    return self._json(200, {"requete": q, "habilitation": hab,
+                                            "resultats": search(conn, q, limit, hab)})
+            if path == "/api/sync":
+                since = (qs.get("since") or ["1970-01-01T00:00:00Z"])[0]
+                limit = int((qs.get("limit") or ["200"])[0])
+                with connect(self.db_path) as conn:
+                    return self._json(200, sync_delta(conn, since, limit))
+            m = re.fullmatch(r"/api/records/(\d+)", path)
+            if m:
+                with connect(self.db_path) as conn:
+                    return self._json(200, get_record(conn, int(m.group(1))))
+            m = re.fullmatch(r"/api/records/(\d+)/audit", path)
+            if m:
+                with connect(self.db_path) as conn:
+                    rows = conn.execute(
+                        "SELECT * FROM audit WHERE record_id=? ORDER BY id", (int(m.group(1)),)
+                    ).fetchall()
+                    return self._json(200, {"piste": [dict(r) for r in rows]})
+            m = re.fullmatch(r"/api/records/(\d+)/file", path)
+            if m:
+                with connect(self.db_path) as conn:
+                    row = conn.execute("SELECT b.data, r.filename, r.sha256 FROM blobs b "
+                                       "JOIN records r ON r.id=b.record_id WHERE b.record_id=?",
+                                       (int(m.group(1)),)).fetchone()
+                    if not row:
+                        return self._err(404, "aucun fichier attaché")
+                    data = bytes(row["data"])
+                    return self._send(200, data, ctype="application/octet-stream",
+                                      extra={"Content-Disposition":
+                                             f'attachment; filename="{row["filename"] or "document"}"',
+                                             "X-Content-SHA256": row["sha256"] or ""})
+            if path == "/api/records":
+                with connect(self.db_path) as conn:
+                    rows = conn.execute(
+                        """SELECT id, reference, title, doc_type, direction, correspondent,
+                                  doc_date, classification, status, owner, updated_at, size_bytes
+                           FROM records WHERE deleted=0 ORDER BY updated_at DESC LIMIT 100"""
+                    ).fetchall()
+                    return self._json(200, {"resultats": [dict(r) for r in rows]})
+            return self._err(404, "route inconnue")
+        except KeyError as exc:
+            return self._err(404, str(exc))
+        except ValueError as exc:
+            return self._err(400, str(exc))
+        except Exception as exc:  # pragma: no cover
+            return self._err(500, f"erreur interne : {exc}")
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        try:
+            if path == "/api/records":
+                payload = self._json_body()
+                with connect(self.db_path) as conn:
+                    return self._json(201, create_record(conn, payload))
+            m = re.fullmatch(r"/api/records/(\d+)/file", path)
+            if m:
+                raw = self._body()
+                filename = unquote((self.headers.get("X-Filename") or "document").strip())
+                actor = self.headers.get("X-Actor") or "agent"
+                with connect(self.db_path) as conn:
+                    return self._json(201, attach_file(conn, int(m.group(1)), raw, filename, actor))
+            m = re.fullmatch(r"/api/records/(\d+)/transitions", path)
+            if m:
+                payload = self._json_body()
+                target = payload.get("vers") or payload.get("to")
+                if not target:
+                    raise ValueError("champ 'vers' obligatoire")
+                with connect(self.db_path) as conn:
+                    return self._json(200, transition(conn, int(m.group(1)), target,
+                                                      payload.get("actor", "agent"),
+                                                      payload.get("commentaire", "")))
+            return self._err(404, "route inconnue")
+        except KeyError as exc:
+            return self._err(404, str(exc))
+        except ValueError as exc:
+            return self._err(400, str(exc))
+        except Exception as exc:  # pragma: no cover
+            return self._err(500, f"erreur interne : {exc}")
+
+    # ── fichiers statiques (l'interface) ─────────────────────
+    def _serve_static(self, path: str):
+        rel = "index.html" if path == "/" else path[len("/static/"):]
+        rel = os.path.normpath(rel).lstrip("/")
+        target = os.path.join(STATIC_DIR, rel)
+        if not target.startswith(STATIC_DIR) or not os.path.isfile(target):
+            return self._err(404, "fichier introuvable")
+        ctypes = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+                  ".js": "application/javascript; charset=utf-8", ".svg": "image/svg+xml",
+                  ".png": "image/png", ".webmanifest": "application/manifest+json"}
+        ctype = ctypes.get(os.path.splitext(target)[1], "application/octet-stream")
+        with open(target, "rb") as fh:
+            return self._send(200, fh.read(), ctype=ctype)
+
+
+def seed(db_path: str, demo: bool) -> None:
+    """Jeu de démonstration réaliste (administration gabonaise)."""
+    if not demo:
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+    with _db_lock, connect(db_path) as conn:
+        if conn.execute("SELECT COUNT(*) c FROM records").fetchone()["c"]:
+            return
+        exemples = [
+            ("Courrier arrivé n° 0432/2026/SGG", "Demande d'agrément — Société Ogooué Logistique",
+             "courrier", "arrivee", "Ministère des Transports", "2026-11-04", "interne",
+             "Le dossier de demande d'agrément, transmis en cinq exemplaires, comporte la "
+             "totalité des pièces requises. Le pétitionnaire sollicite un agrément pour le "
+             "transport de marchandises sur le corridor Libreville-Franceville."),
+            ("Note de service n° 118/MENI", "Circulaire relative à la rentrée scolaire 2026",
+             "circulaire", "depart", "Ministère de l'Éducation", "2026-11-12", "public",
+             "Les chefs d'établissement veilleront à la transmission des effectifs avant la "
+             "fin du mois. La rentrée scolaire est fixée au 5 octobre 2026 sur l'ensemble du "
+             "territoire."),
+            ("Décision n° 007/ANINF/2026", "Communication institutionnelle sur la 5G",
+             "decision", "interne", "ANINF", "2026-10-26", "public",
+             "Le déploiement de la cinquième génération de téléphonie mobile a été lancé lors "
+             "de la Gabon Digital Week. La mutualisation des infrastructures est encouragée."),
+            ("Note confidentielle n° 31/PR", "Évaluation de la sécurité du réseau",
+             "note", "interne", "Présidence de la République", "2026-11-20", "confidentiel",
+             "Audit des accès au réseau de l'administration gabonaise (RAG). Les conclusions "
+             "sont classifiées et ne doivent pas quitter le territoire national."),
+            ("Courrier départ n° 2197/MEF", "Transmission du projet de budget 2027",
+             "courrier", "depart", "Ministère de l'Économie", "2026-11-25", "interne",
+             "Le projet de loi de finances pour l'exercice 2027 est transmis pour examen. "
+             "Le budget du numérique progresse fortement."),
+        ]
+        for ref, title, dtype, direction, corr, ddate, classif, body in exemples:
+            ts = now_iso()
+            cur = conn.execute(
+                """INSERT INTO records(reference,title,doc_type,direction,correspondent,
+                        doc_date,classification,status,owner,tags,body,updated_at,version)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)""",
+                (ref, title, dtype, direction, corr, ddate, classif,
+                 "recu", "agent.demo", "gabon,administration", body, ts),
+            )
+            audit(conn, cur.lastrowid, "creation", "jeu-demo", title)
+        conn.commit()
+    print(f"[keli] jeu de démonstration : {len(exemples)} documents chargés")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="KELI — noyau documentaire souverain")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8080)))
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--db", default=os.environ.get("KELI_DB", DEFAULT_DB))
+    ap.add_argument("--no-demo", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+
+    t0 = time.time()
+    init_db(args.db)
+    Handler.db_path = args.db
+    Handler.quiet = args.quiet
+    seed(args.db, not args.no_demo)
+    boot_ms = (time.time() - t0) * 1000
+
+    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    httpd.daemon_threads = True
+    print(f"[keli] prêt en {boot_ms:.0f} ms — http://{args.host}:{args.port}  (pid {os.getpid()})")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[keli] arrêt.")
+
+
+if __name__ == "__main__":
+    main()

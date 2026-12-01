@@ -1,0 +1,72 @@
+:root{
+  --bg:#0e1512; --panel:#14201b; --line:#22322a; --ink:#e8f0ec; --muted:#8fa89b;
+  --acc:#2fbf71; --acc2:#f2b705; --dang:#e2584d;
+  --mono:ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  -webkit-text-size-adjust:100%}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;
+  padding:14px 16px;border-bottom:1px solid var(--line);background:var(--panel);
+  position:sticky;top:0;z-index:9}
+.brand{display:flex;align-items:center;gap:10px}
+.logo{font-size:26px;color:var(--acc)}
+h1{margin:0;font-size:20px;letter-spacing:.14em}
+.tag{margin:0;color:var(--muted);font-size:11px}
+.net{font-size:12px;color:var(--acc2);border:1px solid var(--line);
+  padding:4px 8px;border-radius:999px;white-space:nowrap}
+.tabs{display:flex;overflow-x:auto;border-bottom:1px solid var(--line);background:var(--panel)}
+.tab{flex:1 0 auto;background:none;border:0;border-bottom:2px solid transparent;
+  color:var(--muted);padding:12px 14px;font-size:14px;cursor:pointer}
+.tab.active{color:var(--ink);border-bottom-color:var(--acc)}
+main{padding:16px;max-width:900px;margin:0 auto}
+.panel{display:none}
+.panel.active{display:block}
+.searchbar{display:flex;gap:8px;flex-wrap:wrap}
+input,select,textarea,button{font:inherit}
+input,select,textarea{background:var(--bg);border:1px solid var(--line);color:var(--ink);
+  padding:10px;border-radius:8px;width:100%}
+input[type=search]{flex:1 1 220px}
+select{flex:0 0 140px;width:auto}
+button{background:var(--acc);color:#04150c;border:0;padding:10px 16px;border-radius:8px;
+  font-weight:600;cursor:pointer}
+button:active{transform:translateY(1px)}
+button.ghost{background:none;border:1px solid var(--line);color:var(--ink);font-weight:400}
+.hint{color:var(--muted);font-size:12.5px;margin:10px 0}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+  padding:14px;margin:0 0 16px}
+.card h2{font-size:15px;margin:0 0 10px;letter-spacing:.03em}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:10px}
+label{display:block;font-size:12.5px;color:var(--muted);margin-bottom:10px}
+label input,label select,label textarea{margin-top:5px;color:var(--ink)}
+.msg{font-size:13px;color:var(--acc);min-height:18px;margin:8px 0 0}
+.msg.err{color:var(--dang)}
+.doc{border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:10px;
+  background:var(--panel)}
+.doc h3{margin:0 0 6px;font-size:15px}
+.doc .ref{font-family:var(--mono);font-size:11.5px;color:var(--acc2)}
+.doc .meta{font-size:12px;color:var(--muted);display:flex;gap:10px;flex-wrap:wrap;margin-top:6px}
+.doc .extrait{font-size:13px;color:#c3d7cc;margin-top:8px}
+.doc mark{background:rgba(242,183,5,.25);color:var(--acc2);border-radius:3px;padding:0 2px}
+.badge{font-size:11px;padding:2px 7px;border-radius:999px;border:1px solid var(--line);
+  color:var(--muted)}
+.badge.confidentiel{border-color:var(--dang);color:var(--dang)}
+.badge.public{border-color:var(--acc);color:var(--acc)}
+.badge.status{background:#1b2b23;color:var(--ink);border-color:#2c4436}
+.actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.actions button{font-size:12px;padding:6px 10px;background:#1d3a2a;color:var(--acc)}
+.statgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:10px;margin-bottom:18px}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}
+.stat b{display:block;font-size:24px;line-height:1.1}
+.stat span{font-size:11.5px;color:var(--muted)}
+.mono{font-family:var(--mono);font-size:11.5px;white-space:pre-wrap;word-break:break-all;
+  background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;
+  min-height:20px;color:var(--muted);margin:8px 0 0}
+footer{text-align:center;color:var(--muted);font-size:11.5px;padding:18px 12px 26px;
+  border-top:1px solid var(--line);margin-top:18px}
+@media (max-width:520px){
+  main{padding:12px}
+  .tabs .tab{padding:11px 10px;font-size:13px}
+  .statgrid{grid-template-columns:repeat(2,1fr)}
+}
