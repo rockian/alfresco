@@ -9,7 +9,7 @@ Le raisonnement complet est dans [`../docs/ADOPTION_GABON.md`](../docs/ADOPTION_
 
 ```bash
 python3 pilot/app.py            # http://localhost:8080
-python3 pilot/test_pilot.py     # 114 vérifications, ~7 s
+python3 pilot/test_pilot.py     # 115 vérifications, ~7 s
 ```
 
 **Se connecter.** Au premier démarrage, un administrateur est créé : `admin` /

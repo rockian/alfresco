@@ -596,6 +596,12 @@ def _corps(port, db, tmp, proc):
         visas = json.loads(visas_body)["visas"]
         check("un visa papier est consigné au retour de liasse",
               any(v["type_visa"] == "papier" for v in visas))
+        st_a, body_a, _, _ = http(port, f"/api/records/{cible}/audit")
+        journal_papier = [a for a in json.loads(body_a)["piste"]
+                          if a["action"] == "visa:papier"]
+        check("le visa papier est attribué à l'automate, pas à une mention",
+              journal_papier and journal_papier[0]["actor"] == "scanner",
+              journal_papier[0]["actor"] if journal_papier else "aucune entrée")
         check("le visa papier n'accorde aucun droit de signature",
               all(v["role"] != "signataire" for v in visas)
               and any(v["role"] == "papier" for v in visas),

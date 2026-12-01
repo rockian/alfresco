@@ -671,6 +671,9 @@ def ingest_scan(conn: sqlite3.Connection, filename: str, data: bytes,
                 "signer_title": "Retour de liasse signée",
                 "type_visa": "papier",
                 "commentaire": f"rattaché par QR depuis {filename}",
+                # l'acteur du journal est l'automate qui a rattaché la pièce,
+                # jamais la mention apposée pour la lisibilité du PDF
+                "_login": actor,
             })
             rec = get_record(conn, rid)
             rec["_rattachement"] = {"reference": info["reference"], "qr": info["qr"]}
