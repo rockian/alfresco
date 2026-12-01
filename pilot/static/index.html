@@ -25,6 +25,7 @@
   <button class="tab" data-tab="parapheur" role="tab">Parapheur</button>
   <button class="tab" data-tab="tableau" role="tab">Tableau de bord</button>
   <button class="tab" data-tab="reseau" role="tab">Lecteur réseau</button>
+  <button class="tab" data-tab="courrier" role="tab">Boîte aux lettres</button>
   <button class="tab" data-tab="sync" role="tab">Synchronisation</button>
 </nav>
 
@@ -172,6 +173,41 @@
         <label>&nbsp;<button id="hash-btn" type="button">Vérifier</button></label>
       </div>
       <pre id="hash-out" class="mono"></pre>
+    </div>
+  </section>
+  <!-- BOÎTE AUX LETTRES -->
+  <section id="courrier" class="panel">
+    <div class="card">
+      <h2>Boîte aux lettres entrante</h2>
+      <p class="hint">
+        Les pièces jointes reçues sur <code id="courrier-adresse">contrats@…</code>
+        entrent automatiquement dans le circuit. Le classement suit l'adresse :
+        <code>contrats@</code> → Contrats, <code>comptabilite@</code> → Pièces Comptables.
+      </p>
+      <div id="courrier-etat" class="etat-courrier"><span class="pastille"></span>
+        <span id="courrier-texte">État inconnu…</span></div>
+      <div class="actions" style="margin-top:12px">
+        <button id="courrier-refresh" type="button">Actualiser</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Importer un message (.eml)</h2>
+      <p class="hint">
+        Sans serveur IMAP, déposez ici un message exporté depuis votre logiciel de
+        courrier : les pièces jointes entrent avec les mêmes règles. Un même message
+        importé deux fois ne crée pas de doublon.
+      </p>
+      <form id="eml-form">
+        <label>Fichier <input type="file" name="eml" accept=".eml,message/rfc822" required></label>
+        <button type="submit">Importer</button>
+      </form>
+      <p class="msg" id="eml-msg" role="status"></p>
+    </div>
+
+    <div class="card">
+      <h2>Derniers courriels reçus</h2>
+      <div id="courrier-liste"><p class="hint">Chargement…</p></div>
     </div>
   </section>
 </main>

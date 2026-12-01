@@ -19,6 +19,7 @@ document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () 
   if (t.dataset.tab === 'tableau') loadDashboard();
   if (t.dataset.tab === 'parapheur') loadParapheur();
   if (t.dataset.tab === 'reseau') loadReseau();
+  if (t.dataset.tab === 'courrier') loadCourrier();
 }));
 
 const api = async (path, opts = {}) => {
@@ -146,6 +147,68 @@ async function loadDashboard() {
     }));
   } catch (e) { $('#record-list').innerHTML = '<p class="msg err">' + esc(e.message) + '</p>'; }
 }
+
+/* ── Boîte aux lettres ───────────────────────────────────── */
+async function loadCourrier() {
+  const boite = $('#courrier-etat');
+  const texte = $('#courrier-texte');
+  try {
+    const d = await api('/api/courriels');
+    const b = d.boite || {};
+    if (b.active) {
+      boite.className = 'etat-courrier actif';
+      texte.textContent = 'Relève active sur ' + b.hote + ' / ' + b.dossier +
+        ' · ' + b.messages + ' message(s), ' + b.documents + ' document(s)';
+    } else {
+      boite.className = 'etat-courrier inactif';
+      texte.textContent = b.message || 'Relève non configurée — import .eml disponible';
+    }
+    if (b.dernier_erreur) texte.textContent += ' · dernier incident : ' + b.dernier_erreur;
+
+    const recents = d.recents || [];
+    $('#courrier-liste').innerHTML = recents.length ? recents.map((c) =>
+      '<div class="courriel' + (c.ignore ? ' ignore' : '') + '">' +
+        '<div class="courriel-exp">' + esc(c.expediteur || 'inconnu') + '</div>' +
+        '<div class="courriel-suj">' + esc(c.sujet || '(sans objet)') + '</div>' +
+        '<div class="courriel-dat">' + esc((c.recu_le || '').slice(0, 16).replace('T', ' ')) +
+          (c.ignore ? ' · écarté : ' + esc(c.motif || '') : '') + '</div>' +
+      '</div>').join('') : '<p class="hint">Aucun courriel relevé pour le moment.</p>';
+  } catch (e) {
+    boite.className = 'etat-courrier inactif';
+    texte.textContent = e.message;
+  }
+}
+
+$('#courrier-refresh').addEventListener('click', loadCourrier);
+
+$('#eml-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  const msg = $('#eml-msg');
+  const file = f.eml.files[0];
+  if (!file) return;
+  msg.className = 'msg';
+  msg.textContent = 'Analyse du message…';
+  try {
+    const buf = await file.arrayBuffer();
+    const r = await api('/api/courriels', {
+      method: 'POST', headers: { 'Content-Type': 'message/rfc822' }, body: buf,
+    });
+    if (r.deja_vu) {
+      msg.className = 'msg';
+      msg.textContent = 'Message déjà enregistré : aucun doublon créé.';
+    } else if (r.ignore) {
+      msg.className = 'msg err';
+      msg.textContent = 'Message écarté — ' + (r.motif || 'aucune pièce exploitable');
+    } else {
+      msg.textContent = r.documents.length + ' document(s) créé(s) : ' +
+        r.documents.map((d) => d.reference).join(', ') +
+        (r.motif ? ' · ' + r.motif : '');
+    }
+    f.reset();
+    loadCourrier();
+  } catch (e) { msg.className = 'msg err'; msg.textContent = e.message; }
+});
 
 /* ── Synchronisation différentielle ──────────────────────── */
 $('#sync-btn').addEventListener('click', async () => {

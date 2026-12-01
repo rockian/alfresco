@@ -249,18 +249,21 @@ personnalisation promise, c'est la zone 3.
 
 ### 5.2 Ce que le prototype démontre (mesuré, pas promis)
 
-Résultats de `python3 pilot/test_pilot.py` — **26 vérifications, 26 réussies** :
+Résultats de `python3 pilot/test_pilot.py` — **125 vérifications, 125 réussies** — et de
+`python3 pilot/test_imap.py` — **21 vérifications** :
 
 | Propriété | Mesure |
 |---|---|
 | Démarrage à froid jusqu'au premier octet de réponse | **~65 ms** |
 | Mémoire résidente du service | **22,5 Mo** |
-| Ingestion d'un document | **2,5 ms** |
+| Ingestion d'un document | **2,6 ms** |
 | Recherche plein texte, médiane (300 documents) | **1,9 ms** |
-| Recherche plein texte, p95 | **3,0 ms** |
-| Interface complète (HTML + CSS + JS) | **16,3 Ko** |
+| Recherche plein texte, p95 | **3,7 ms** |
+| Interface complète (HTML + CSS + JS + connexion) | **30,8 Ko** |
 | Synchronisation initiale (5 documents) | 2,8 Ko |
 | Synchronisation suivante (rien de neuf) | **0,1 Ko** |
+| Vérification d'un mot de passe (scrypt) | **~35 ms** |
+| Détection d'une altération du journal d'audit | immédiate, localisée à l'entrée |
 
 Recherche française vérifiée : « arrivee » trouve « Courrier arrivé », « ogooue » trouve
 « Ogooué », « rentree » trouve « rentrée », « securite » trouve « sécurité », « arriver » trouve
@@ -278,7 +281,19 @@ Fonctions couvertes par le prototype :
 - **circuit de validation** contraint : reçu → en traitement → visé → signé → archivé, avec
   refus des transitions illégales ;
 - **empreinte SHA-256** de chaque fichier, vérifiable, base de la valeur probante ;
-- **piste d'audit** en ajout seul, horodatée et attribuée ;
+- **piste d'audit enchaînée par empreintes** : une ligne modifiée ou supprimée rompt la
+  chaîne, et la vérification dit à quelle entrée (y compris pour un journal antérieur à
+  la mise à jour, scellé sans être réécrit) ;
+- **authentification nominative** : échelons lecteur / rédacteur / viseur / administrateur,
+  habilitation distincte public / interne / confidentiel, mots de passe scrypt, sessions
+  hachées en base et jeton en cookie `HttpOnly` ; l'identité portée au journal est celle du
+  compte connecté, jamais un en-tête déclaratif ;
+- **parapheur** : visa électronique au paraphe visible, visa papier rattaché par QR, annexe
+  et bordereau imprimables ;
+- **lecteur réseau WebDAV** et **dossier surveillé** pour les scanners, écritures attribuées
+  au compte réel ;
+- **boîte aux lettres entrante** : les pièces reçues sur `contrats@` ou `comptabilite@`
+  entrent et se classent d'après l'adresse, sans doublon si la relève est rejouée ;
 - **synchronisation différentielle** par curseur pour les liaisons VSAT/3G.
 
 ### 5.3 Ce qu'il ne fait pas (et qu'il ne faut pas lui demander)
@@ -292,7 +307,11 @@ La crédibilité d'un cahier des charges tient à ce qu'il exclut :
   travailleur séparé, nocturne) ;
 - pas de **records management certifié** type DoD 5015.2 (le module AGS d'Alfresco reste
   supérieur — s'il est réellement exigé, il faut l'acheter) ;
-- pas de **fédération** avec les systèmes existants en un clic.
+- pas de **fédération** avec les systèmes existants en un clic ;
+- pas d'**envoi SMTP** des accusés de réception (le message est composé, le relais reste à
+  brancher) ;
+- pas de **relève des messages déjà lus** : un courriel ouvert dans le logiciel de
+  messagerie avant la relève sort du périmètre. La règle d'organisation doit le dire.
 
 ### 5.4 Architecture cible
 
@@ -331,7 +350,7 @@ d'exploitation récurrent, donc la principale cause d'abandon.
 |---|---|---|---|
 | 0 — Cadrage | 2 semaines | 3 processus réels, 20 utilisateurs pilotes | liste signée des processus, pas des fonctionnalités |
 | 1 — Pilote (ce dépôt) | 4 semaines | service déployé, 500 documents réels | 10 agents atteignent le document en < 3 s sur leur téléphone |
-| 2 — Durcissement | 6 semaines | authentification annuaire, chiffrement au repos, sauvegarde testée | restauration complète chronométrée et rejouée |
+| 2 — Durcissement | 6 semaines | annuaire LDAP/SSO (l'authentification locale est livrée), chiffrement au repos, sauvegarde testée | restauration complète chronométrée et rejouée |
 | 3 — Généralisation | 8 semaines | 3 directions, formation de 2 développeurs locaux | un développeur local fusionne une évolution seul |
 | 4 — Transfert | continu | dépôt git national, documentation en français | plus aucune dépendance à l'équipe initiale |
 

@@ -41,6 +41,7 @@ import parapheur
 import webdav
 import qrdecode
 import auth
+import mailbox
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(APP_DIR, "static")
@@ -129,6 +130,17 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_record ON audit(record_id);
 
+-- un message ne doit jamais entrer deux fois, même si la relève est rejouée
+CREATE TABLE IF NOT EXISTS courriels (
+    message_id  TEXT PRIMARY KEY,
+    recu_le     TEXT NOT NULL,
+    expediteur  TEXT,
+    sujet       TEXT,
+    documents   TEXT NOT NULL DEFAULT '[]',   -- identifiants créés
+    ignore      INTEGER NOT NULL DEFAULT 0,
+    motif       TEXT
+);
+
 CREATE TABLE IF NOT EXISTS folders (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     path       TEXT NOT NULL UNIQUE,        -- ex. "Courrier Arrivée/2026"
@@ -172,6 +184,7 @@ CLASSIFICATION_ORDER = {"public": 0, "interne": 1, "confidentiel": 2}
 # dossier surveillé restait vivant sans jamais rien traiter.
 _db_lock = threading.RLock()
 HOTFOLDER: "webdav.HotFolder | None" = None
+BOITE: "mailbox.BoiteEntrante | None" = None
 
 
 def now_iso() -> str:
@@ -530,6 +543,89 @@ def ingest_file(conn: sqlite3.Connection, filename: str, data: bytes,
     return record
 
 
+def courriel_deja_vu(conn: sqlite3.Connection, message_id: str) -> dict | None:
+    row = conn.execute("SELECT * FROM courriels WHERE message_id=?",
+                       (message_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def deposer_courriel(conn: sqlite3.Connection, message: dict,
+                     dossier: str | None = None) -> dict:
+    """Transforme un message en documents. Idempotent par Message-ID.
+
+    Renvoie {documents: [...], ignore: bool, motif: str, deja_vu: bool}.
+    Un message sans pièce jointe n'est pas une erreur : il est consigné comme
+    ignoré — un bureau d'ordre doit pouvoir dire « reçu, sans suite ».
+    """
+    identifiant = message.get("message_id") or \
+        hashlib.sha256((message.get("sujet", "") + (message.get("date") or "") +
+                        (message.get("expediteur") or "")).encode()).hexdigest()
+    deja = courriel_deja_vu(conn, identifiant)
+    if deja:
+        return {"documents": json.loads(deja["documents"] or "[]"),
+                "ignore": bool(deja["ignore"]), "motif": deja["motif"],
+                "deja_vu": True}
+
+    # le classement hérite de l'adresse réellement destinataire : c'est la
+    # « métadonnée portée par le dossier », sans rien demander à l'agent
+    adresse = (message.get("destinataire")
+               or os.environ.get("KELI_BOITE_ADRESSE", "contrats@ged.entreprise.ga"))
+    doc_type, dossier = mailbox.analyser_dossier_imap(adresse)
+    retenues, refus = mailbox.choisir_pieces(message)
+    sujet = mailbox.objet_document(message)
+    expediteur = message.get("expediteur") or "inconnu"
+
+    if not retenues:
+        motif = "aucune pièce exploitable" + ((" — " + " ; ".join(refus)) if refus else "")
+        conn.execute(
+            "INSERT INTO courriels(message_id, recu_le, expediteur, sujet, documents, "
+            "ignore, motif) VALUES (?,?,?,?,?,?,?)",
+            (identifiant, now_iso(), expediteur, sujet, "[]", 1, motif))
+        audit(conn, None, "courriel_ignore", "boite-arrivee",
+              f"{expediteur} — {sujet[:80]} : {motif[:120]}")
+        conn.commit()
+        return {"documents": [], "ignore": True, "motif": motif, "deja_vu": False}
+
+    crees = []
+    for piece in retenues:
+        payload = {
+            "title": sujet,
+            "reference": None,
+            "doc_type": doc_type,
+            "direction": "arrivee",
+            "correspondent": message.get("nom_expediteur") or expediteur,
+            "doc_date": (message.get("date") or "")[:10] or None,
+            "classification": "interne",
+            "owner": expediteur,
+            "body": message.get("corps") or "",
+            "_actor": "boite-arrivee",
+        }
+        record = create_record(conn, payload)
+        conn.execute("UPDATE records SET folder_path=? WHERE id=?",
+                     (dossier, record["id"]))
+        conn.commit()
+        record = attach_file(conn, record["id"], piece["data"], piece["filename"],
+                             "boite-arrivee")
+        audit(conn, record["id"], "courriel_recu", "boite-arrivee",
+              f"de {expediteur} — pièce {piece['filename']}")
+        crees.append({"id": record["id"], "reference": record["reference"],
+                      "filename": piece["filename"]})
+        conn.commit()
+
+    if refus:
+        audit(conn, crees[0]["id"] if crees else None, "courriel_piece_refusee",
+              "boite-arrivee", " ; ".join(refus)[:160])
+
+    conn.execute(
+        "INSERT INTO courriels(message_id, recu_le, expediteur, sujet, documents, "
+        "ignore, motif) VALUES (?,?,?,?,?,?,?)",
+        (identifiant, now_iso(), expediteur, sujet,
+         json.dumps(crees, ensure_ascii=False), 0, " ; ".join(refus) or None))
+    conn.commit()
+    return {"documents": crees, "ignore": False, "motif": " ; ".join(refus),
+            "deja_vu": False}
+
+
 def folder_of(record: dict) -> str:
     return record.get("folder_path") or ""
 
@@ -852,6 +948,19 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 with connect(self.db_path) as conn:
                     return self._json(200, auth.verify_chain(conn))
+            if path == "/api/courriels":
+                if self._require("rechercher") is None:
+                    return
+                with connect(self.db_path) as conn:
+                    recents = [dict(r) for r in conn.execute(
+                        "SELECT recu_le, expediteur, sujet, ignore, motif "
+                        "FROM courriels ORDER BY recu_le DESC LIMIT 20")]
+                    total = conn.execute("SELECT COUNT(*) c FROM courriels").fetchone()["c"]
+                etat = BOITE.etat() if BOITE is not None else {
+                    "active": False, "message": "boîte non configurée "
+                    "(KELI_IMAP_HOTE, KELI_IMAP_UTILISATEUR, KELI_IMAP_MOTDEPASSE)"}
+                return self._json(200, {"boite": etat, "traites": total,
+                                        "recents": recents})
             if path == "/api/sessions":
                 if self._require("administrer") is None:
                     return
@@ -1035,6 +1144,29 @@ class Handler(BaseHTTPRequestHandler):
                           f"{u['username']} ({u['role']}/{u['classification']})")
                     conn.commit()
                 return self._json(201, u)
+            if path == "/api/courriels":
+                user = self._require("deposer")
+                if user is None:
+                    return
+                brut = self._body()
+                if not brut:
+                    raise ValueError("message vide")
+                message = mailbox.decoder_message(brut)
+                with connect(self.db_path) as conn:
+                    bilan = deposer_courriel(conn, message)
+                    if not bilan["deja_vu"]:
+                        audit(conn, None, "courriel_importe", user["username"],
+                              f"{message.get('expediteur')} — "
+                              f"{len(bilan['documents'])} document(s)")
+                    conn.commit()
+                return self._json(201, {
+                    "expediteur": message.get("expediteur"),
+                    "sujet": mailbox.objet_document(message),
+                    "documents": bilan["documents"],
+                    "ignore": bilan["ignore"],
+                    "motif": bilan["motif"],
+                    "deja_vu": bilan["deja_vu"],
+                })
             if path == "/api/records":
                 user = self._require("deposer")
                 if user is None:
@@ -1610,6 +1742,36 @@ def main() -> None:
                                      interval=float(os.environ.get("KELI_HOTFOLDER_INTERVAL", 2.0)))
         HOTFOLDER.start()
         print(f"[keli] dossier surveillé : {hot_dir}")
+
+    # boîte aux lettres : le courrier entre dans le circuit sans qu'on l'y pousse
+    global BOITE
+    hote = os.environ.get("KELI_IMAP_HOTE")
+    if hote and os.environ.get("KELI_IMAP_UTILISATEUR"):
+        def _traiter(message):
+            with connect(args.db) as c:
+                bilan = deposer_courriel(c, message)
+                return {
+                    "documents": [d["reference"] for d in bilan["documents"]],
+                    "ignore": bilan["ignore"],
+                    "motif": bilan["motif"],
+                    "deja_vu": bilan["deja_vu"],
+                }
+        BOITE = mailbox.BoiteEntrante(
+            hote,
+            os.environ["KELI_IMAP_UTILISATEUR"],
+            os.environ.get("KELI_IMAP_MOTDEPASSE", ""),
+            _traiter,
+            dossier=os.environ.get("KELI_IMAP_DOSSIER", "INBOX"),
+            intervalle=float(os.environ.get("KELI_IMAP_INTERVALLE", 60)),
+            ssl=os.environ.get("KELI_IMAP_SSL", "1") != "0",
+            port=int(os.environ["KELI_IMAP_PORT"]) if os.environ.get("KELI_IMAP_PORT") else None,
+        )
+        BOITE.start()
+        print(f"[keli] boîte aux lettres : {hote} / {BOITE.dossier} "
+              f"(toutes les {BOITE.intervalle:.0f} s)")
+    else:
+        print("[keli] boîte aux lettres : non configurée "
+              "(KELI_IMAP_HOTE + KELI_IMAP_UTILISATEUR) — import .eml disponible")
 
     boot_ms = (time.time() - t0) * 1000
 

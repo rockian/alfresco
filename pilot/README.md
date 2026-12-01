@@ -9,7 +9,8 @@ Le raisonnement complet est dans [`../docs/ADOPTION_GABON.md`](../docs/ADOPTION_
 
 ```bash
 python3 pilot/app.py            # http://localhost:8080
-python3 pilot/test_pilot.py     # 115 vérifications, ~7 s
+python3 pilot/test_pilot.py     # 125 vérifications, ~7 s
+python3 pilot/test_imap.py      # 21 vérifications du dialogue IMAP
 ```
 
 **Se connecter.** Au premier démarrage, un administrateur est créé : `admin` /
@@ -48,6 +49,8 @@ Python 3.9+ et sa bibliothèque standard suffisent (SQLite FTS5 est compilé ave
 | **WebDAV** : lister, déposer, déplacer | `PROPFIND` `PUT` `GET` `MOVE` `MKCOL` `DELETE` |
 | Arborescence + état du dossier surveillé | `GET /api/arborescence` |
 | **Rattachement par QR** (scan entrant) | automatique à l'ingestion |
+| **Boîte aux lettres** : état, derniers reçus | `GET /api/courriels` |
+| Import d'un message `.eml` | `POST /api/courriels` |
 
 ## Propriétés vérifiées
 
@@ -269,6 +272,98 @@ est revenue à telle heure ; elle ne dit pas que la signature est authentique. C
 exactement le périmètre honnête d'un système : le numérique prouve la circulation, pas
 l'identité derrière une encre.
 
+## Boîte aux lettres entrante
+
+**Le problème.** Dix-huit mois après une mise en service, une GED se vide : plus
+personne n'y dépose, parce que déposer demande d'ouvrir l'outil. Le courrier, lui, arrive
+déjà par messagerie. On ne demande donc pas aux agents d'exporter puis d'importer : on
+branche la GED sur une boîte.
+
+```bash
+KELI_IMAP_HOTE=imap.ged.entreprise.ga \
+KELI_IMAP_UTILISATEUR=contrats@ged.entreprise.ga \
+KELI_IMAP_MOTDEPASSE=… \
+python3 pilot/app.py
+```
+
+La relève se fait toutes les 60 s (`KELI_IMAP_INTERVALLE`), sur les messages non lus
+seulement, en `BODY.PEEK` — un message n'est marqué lu **qu'après** traitement réussi.
+Une base momentanément indisponible ne fait donc jamais perdre un courriel : il sera
+relevé à la passe suivante.
+
+### Le classement hérite de l'adresse
+
+C'est la « métadonnée héritée du dossier », appliquée au courrier. Personne ne saisit
+rien : l'adresse destinataire porte déjà le classement.
+
+| Adresse | Type | Rangé dans |
+|---|---|---|
+| `contrats@…` | courrier | Contrats |
+| `comptabilite@…` | facture | Pièces Comptables |
+| `personnel@…` | courrier | Dossiers du Personnel |
+| `courrier@…` | courrier | Courrier Arrivée |
+
+Le destinataire est lu **dans le message** (`To:`), pas dans une variable
+d'environnement : renvoyer un dossier à `comptabilite@` le range correctement, même si le
+travailleur relève une autre boîte.
+
+### Ce qui entre, ce qui reste dehors
+
+| Cas | Décision |
+|---|---|
+| pièce jointe PDF, Office, image, archive | entre, une version par pièce |
+| exécutable (`.exe`, `.js`, `.msi`, `.hta`…) | refusé, motif consigné |
+| pièce > 40 Mo | refusée, motif consigné |
+| message sans pièce | écarté, mais **tracé** (un bureau d'ordre doit pouvoir dire « reçu, sans suite ») |
+| nom de pièce `../../etc/passwd` | neutralisé en `passwd` |
+| message déjà relevé (même `Message-ID`) | ignoré — aucune relève rejouée ne crée de doublon |
+
+### L'accusé de réception
+
+L'expéditeur reçoit immédiatement les références attribuées :
+
+```
+Objet : Dossier d'agrément 2027
+Référence : KELI-2026-000006
+Référence : KELI-2026-000007
+```
+
+C'est le bordereau du bureau d'ordre, et cela supprime les appels « avez-vous bien reçu
+mon dossier ? ». L'accusé est en texte brut, sans HTML, sans pixel de suivi.
+
+### Sans serveur IMAP : l'import `.eml`
+
+L'onglet **Boîte aux lettres** accepte un message exporté depuis n'importe quel logiciel
+de courrier. Mêmes règles, même classement, même idempotence :
+
+```bash
+curl -b jar -X POST localhost:8080/api/courriels \
+  -H 'Content-Type: message/rfc822' --data-binary @dossier.eml
+```
+
+C'est le moyen de vérifier le canal sans provisionner de boîte — et le plan de repli d'une
+administration dont le serveur de messagerie n'expose pas IMAP.
+
+### Ce que le canal ne fait pas
+
+**Il ne relève pas les messages déjà lus.** Si un agent ouvre un message dans son
+logiciel de courrier avant la relève, il sort du périmètre (`UNSEEN`) : KELI ne le verra
+jamais. C'est un choix de prudence (ne pas ressaisir tout un historique de boîte) mais il
+faut le dire : la règle d'organisation devient « on n'ouvre pas la boîte partagée », ou
+bien on relève tout l'historique une fois à l'installation.
+
+**Il n'envoie pas les accusés tout seul.** Le message d'accusé est composé et vérifié, mais
+l'envoi SMTP n'est pas branché : il faut un relais, et un relais mal configuré finit en
+courrier indésirable. C'est une ligne à ajouter, pas une architecture.
+
+**Il ne lit pas le corps HTML comme un navigateur.** On en extrait le texte indexable,
+rien de plus. Pas de rendu, donc pas de risque.
+
+**La compatibilité avec Dovecot, Exchange ou Zimbra n'est pas prouvée** par les
+tests — `pilot/test_imap.py` vérifie le dialogue émis contre un serveur simulé (21
+contrôles). Avant mise en service, une relève réelle sur une boîte de test reste
+indispensable.
+
 ## Choix de conception, assumés
 
 - **Un seul processus.** Pas de Tomcat, pas de Solr, pas d'ActiveMQ. C'est ce qui rend
@@ -288,8 +383,9 @@ l'identité derrière une encre.
 ## Ce que le pilote ne fait pas
 
 Gestion de versions fine, coffre de signatures qualifiées, OCR de qualité, records management
-certifié DoD 5015.2, fédération avec des systèmes tiers. Voir la section 5.3 du document
-principal pour la liste complète et les raisons.
+certifié DoD 5015.2, fédération avec des systèmes tiers. Côté courrier : envoi SMTP des
+accusés, relève des messages déjà lus, rendu HTML. Voir la section 5.3 du document principal
+pour la liste complète et les raisons.
 
 ## Passer en production
 
@@ -303,5 +399,7 @@ Quatre choses manquent avant un déploiement réel :
    protège contre l'accident et la fraude banale, pas contre un administrateur déterminé.
 3. **Chiffrement au repos** — SQLCipher ou chiffrement du volume, selon la sensibilité.
 4. **Travailleur OCR** — processus séparé, planifié la nuit, avec file d'attente persistante.
+5. **Relais SMTP** pour les accusés de réception, avec enregistrements SPF/DKIM — sans quoi
+   les accusés finissent en indésirables et l'expéditeur croit son dossier perdu.
 
 Aucune de ces briques ne remet en cause l'architecture à un seul processus.

@@ -120,3 +120,23 @@
   #barre-identite .qui em { display: none; }
   #barre-identite .qui { font-size: 0.7rem; }
 }
+
+/* ── Boîte aux lettres ───────────────────────────────────── */
+.etat-courrier{display:flex;align-items:center;gap:9px;padding:10px 12px;
+  border-radius:9px;border:1px solid var(--line);background:rgba(0,0,0,.22);
+  font-size:.82rem}
+.etat-courrier .pastille{width:9px;height:9px;border-radius:50%;flex:0 0 auto}
+.etat-courrier.actif .pastille{background:#4ad3a8;box-shadow:0 0 0 3px rgba(74,211,168,.18)}
+.etat-courrier.inactif .pastille{background:#8fa89b}
+.etat-courrier.actif{border-color:rgba(74,211,168,.35)}
+
+.courriel{padding:10px 0;border-bottom:1px solid var(--line)}
+.courriel:last-child{border-bottom:0}
+.courriel.ignore{opacity:.55}
+.courriel-exp{font-size:.74rem;color:#8fa89b;letter-spacing:.03em}
+.courriel-suj{font-size:.92rem;margin:.16rem 0}
+.courriel-dat{font-size:.7rem;color:#8fa89b}
+
+#eml-form{display:grid;gap:.7rem}
+#eml-form input[type=file]{padding:9px;font-size:.8rem}
+#courrier-adresse{font-size:.78rem}

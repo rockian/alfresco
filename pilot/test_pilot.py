@@ -615,6 +615,84 @@ def _corps(port, db, tmp, proc):
                                     "Courrier Arrivée", "scanner")
         check("un scan sans QR crée un document distinct", sans["id"] != cible)
 
+        print("\n=== BOÎTE AUX LETTRES ENTRANTE ===")
+        import mailbox as _mbox
+        from email.message import EmailMessage as _EM
+
+        def _fabriquer(dest, sujet, pieces, mid):
+            m = _EM()
+            m["From"] = "Société Ogooué Logistique <direction@ogooue.ga>"
+            m["To"] = dest
+            m["Subject"] = sujet
+            m["Message-ID"] = mid
+            m["Date"] = "Mon, 01 Dec 2026 09:15:00 +0100"
+            m.set_content("Veuillez trouver ci-joint.\n\n> citation historique")
+            for nom, contenu in pieces:
+                m.add_attachment(contenu, maintype="application", subtype="pdf",
+                                 filename=nom)
+            return m.as_bytes()
+
+        eml = _fabriquer("contrats@ged.entreprise.ga", "RE: Dossier d'agrément 2027",
+                         [("contrat.pdf", b"%PDF-1.4 contrat")],
+                         "<m1@ogooue.ga>")
+        st, body, _, _ = http(port, "/api/courriels", "POST", eml,
+                              {"Content-Type": "message/rfc822"},
+                              session=SESSIONS["aline"])
+        premier = json.loads(body)
+        check("un message entrant crée un document", st == 201 and
+              len(premier["documents"]) == 1, f"HTTP {st}, {len(premier['documents'])} doc")
+        check("le sujet est nettoyé de son préfixe RE:",
+              premier["sujet"] == "Dossier d'agrément 2027", premier["sujet"])
+
+        st, body, _, _ = http(port, "/api/courriels", "POST", eml,
+                              {"Content-Type": "message/rfc822"},
+                              session=SESSIONS["aline"])
+        rejoue = json.loads(body)
+        check("le même message rejoué ne crée pas de doublon",
+              rejoue["deja_vu"] is True and
+              [d["id"] for d in rejoue["documents"]] == [d["id"] for d in premier["documents"]])
+
+        eml2 = _fabriquer("comptabilite@ged.entreprise.ga", "Facture n° 118",
+                          [("facture.pdf", b"%PDF-1.4 facture")], "<m2@cabinet.ga>")
+        st, body, _, _ = http(port, "/api/courriels", "POST", eml2,
+                              {"Content-Type": "message/rfc822"},
+                              session=SESSIONS["aline"])
+        docid = json.loads(body)["documents"][0]["id"]
+        st, body, _, _ = http(port, f"/api/records/{docid}", session=SESSIONS["marie"])
+        recu = json.loads(body)
+        check("le classement hérite de l'adresse comptabilite@",
+              recu["folder_path"] == "Pièces Comptables" and recu["doc_type"] == "facture",
+              f"{recu['folder_path']} / {recu['doc_type']}")
+
+        eml3 = _fabriquer("contrats@ged.entreprise.ga", "Sans pièce", [], "<m3@ogooue.ga>")
+        st, body, _, _ = http(port, "/api/courriels", "POST", eml3,
+                              {"Content-Type": "message/rfc822"},
+                              session=SESSIONS["aline"])
+        sans = json.loads(body)
+        check("un message sans pièce est écarté et motivé",
+              sans["ignore"] is True and "pièce" in (sans["motif"] or ""), sans["motif"])
+
+        eml4 = _fabriquer("contrats@ged.entreprise.ga", "Pièce piégée",
+                          [("../../etc/passwd", b"x")], "<m4@ogooue.ga>")
+        st, body, _, _ = http(port, "/api/courriels", "POST", eml4,
+                              {"Content-Type": "message/rfc822"},
+                              session=SESSIONS["aline"])
+        piege = json.loads(body)
+        check("un nom de pièce ne peut pas traverser les chemins",
+              "/" not in piege["documents"][0]["filename"], piege["documents"][0]["filename"])
+
+        st, body, _, _ = http(port, "/api/courriels")
+        etat = json.loads(body)
+        check("l'état de la boîte est exposé",
+              "boite" in etat and etat["traites"] >= 3, f"{etat['traites']} courriels")
+        check("la boîte non configurée est annoncée, pas masquée",
+              etat["boite"].get("active") is False and "message" in etat["boite"])
+
+        for chemin, methode in [("/api/courriels", "GET"), ("/api/courriels", "POST")]:
+            st, _, _, _ = http(port, chemin, methode, eml if methode == "POST" else None,
+                               {"Content-Type": "message/rfc822"}, session="")
+            check(f"anonyme → {methode} {chemin} : 401", st == 401, f"HTTP {st}")
+
         print("\n=== RÉSOLUTION DE RÉFÉRENCE (pas de doublon au scan) ===")
         with keli.connect(db) as c:
             cas = [("118/MENI", 2), ("007/ANINF/2026", 3), ("31/PR", 4),
