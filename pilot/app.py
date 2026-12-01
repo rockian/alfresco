@@ -1103,7 +1103,8 @@ class Handler(BaseHTTPRequestHandler):
                 with connect(self.db_path) as conn:
                     rows = conn.execute(
                         f"""SELECT id, reference, title, doc_type, direction, correspondent,
-                                   doc_date, classification, status, owner, updated_at, size_bytes
+                                   doc_date, classification, status, owner, updated_at,
+                                   size_bytes, folder_path, filename
                             FROM records WHERE deleted=0 AND classification IN ({marks})
                             ORDER BY updated_at DESC LIMIT 100""", avec_droit).fetchall()
                     return self._json(200, {"resultats": [dict(r) for r in rows]})

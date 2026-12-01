@@ -77,6 +77,7 @@ const docCard = (d, extrait) => `
       <span class="badge status">${esc(LABEL[d.status] || d.status)}</span>
       <span>${esc(d.correspondent || '')}</span>
       <span>${esc((d.doc_date || '').slice(0, 10))}</span>
+      ${d.folder_path ? `<span class="dossier">📁 ${esc(d.folder_path)}</span>` : ''}
       ${d.has_file || d.size_bytes ? '<span>🔒 SHA‑256</span>' : ''}
     </div>
     ${extrait ? `<div class="extrait">${extrait}</div>` : ''}
