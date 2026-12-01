@@ -305,6 +305,45 @@ def main():
         check("le journal redevient conforme une fois l'entrée restaurée",
               json.loads(body)["valide"] is True)
 
+        print("\n=== REPRISE D'UN JOURNAL ANTÉRIEUR (migration) ===")
+        import sqlite3 as _sq2
+        veille = os.path.join(tmp, "ancien.db")
+        with _sq2.connect(veille) as c:
+            c.executescript("""
+                CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    record_id INTEGER, action TEXT NOT NULL,
+                    actor TEXT NOT NULL DEFAULT 'systeme', at TEXT NOT NULL,
+                    detail TEXT);
+                INSERT INTO audit(record_id, action, actor, at, detail) VALUES
+                    (1, 'creation', 'jeu-demo', '2026-01-10T08:00:00Z', 'entrée ancienne'),
+                    (1, 'transition:recu->vise', 'jeu-demo', '2026-01-11T09:00:00Z', 'circuit'),
+                    (2, 'creation', 'jeu-demo', '2026-01-12T10:00:00Z', 'autre');
+            """)
+        with _sq2.connect(veille) as c:
+            c.row_factory = _sq2.Row
+            scelle = keli.auth.sceller_heritage(c)
+            etat = keli.auth.verify_chain(c)
+        check("un journal antérieur est scellé à la migration",
+              scelle and scelle["entrees"] == 3, f"{scelle['entrees']} entrées scellées")
+        check("le journal migré est déclaré conforme", etat["valide"] is True)
+
+        with _sq2.connect(veille) as c:
+            c.execute("UPDATE audit SET actor='ministre' WHERE id=2")
+        with _sq2.connect(veille) as c:
+            c.row_factory = _sq2.Row
+            etat = keli.auth.verify_chain(c)
+        check("modifier une entrée d'avant le sceau est détecté",
+              etat["valide"] is False, etat.get("detail", "")[:44])
+
+        with _sq2.connect(veille) as c:
+            c.execute("UPDATE audit SET actor='jeu-demo' WHERE id=2")
+            c.execute("DELETE FROM audit WHERE id=3")
+        with _sq2.connect(veille) as c:
+            c.row_factory = _sq2.Row
+            etat = keli.auth.verify_chain(c)
+        check("supprimer une entrée d'avant le sceau est détecté",
+              etat["valide"] is False)
+
         print("\n=== INTÉGRITÉ / VALEUR PROBANTE ===")
         payload = json.dumps({"title": "Test intégrité", "body": "contenu scellé"}).encode()
         st, body, _, cookie = http(port, "/api/records", "POST", payload,

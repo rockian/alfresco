@@ -9,7 +9,7 @@ Le raisonnement complet est dans [`../docs/ADOPTION_GABON.md`](../docs/ADOPTION_
 
 ```bash
 python3 pilot/app.py            # http://localhost:8080
-python3 pilot/test_pilot.py     # 101 vérifications, ~7 s
+python3 pilot/test_pilot.py     # 105 vérifications, ~12 s
 ```
 
 **Se connecter.** Au premier démarrage, un administrateur est créé : `admin` /
@@ -204,6 +204,28 @@ un accès complet à la base peut recalculer toute la chaîne. C'est une **preuv
 non-altération accidentelle ou opportuniste**, pas une preuve d'horodatage qualifiée. Pour
 aller plus loin, il faut ancrer périodiquement la tête de chaîne hors de la machine
 (ANINF, ou un simple courriel mensuel scellé) — c'est une ligne de code, pas un projet.
+
+### Reprendre une base existante
+
+Une base antérieure à l'enchaînement possède des entrées d'audit sans empreinte. La
+tentation est de recalculer la chaîne sur ces lignes — mais cela **réécrirait le passé**,
+exactement ce qu'un journal ne doit pas permettre.
+
+KELI procède autrement : les entrées existantes gardent leur contenu et leur horodatage, et
+une empreinte globale de leur état est consignée comme **sceau d'héritage**
+(`heritage_scelle`), point de départ de la chaîne. Modifier ou supprimer plus tard une ligne
+d'avant le sceau fait diverger l'empreinte recalculée : l'altération est détectée, et la
+cause affichée le dit explicitement.
+
+Au premier démarrage sur `pilot/data/keli.db` (19 entrées antérieures) :
+
+```
+[keli] journal antérieur scellé : 19 entrées, empreinte 6f8ec38b236a…
+```
+
+La migration ne duplique aucun document et ne perd aucune entrée. Quatre contrôles du banc
+couvrent ce scénario : sceau posé, journal conforme, modification détectée, suppression
+détectée.
 
 ### Sessions
 

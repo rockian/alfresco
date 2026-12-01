@@ -201,6 +201,11 @@ def init_db(db_path: str) -> None:
             conn.execute("ALTER TABLE audit ADD COLUMN prev_hash TEXT")
             conn.execute("ALTER TABLE audit ADD COLUMN hash TEXT")
             conn.commit()
+            # les entrées antérieures reçoivent un sceau, pas une réécriture
+            scelle = auth.sceller_heritage(conn)
+            if scelle:
+                print(f"[keli] journal antérieur scellé : {scelle['entrees']} entrées, "
+                      f"empreinte {scelle['empreinte'][:12]}…")
 
 
 def strip_accents(text: str) -> str:

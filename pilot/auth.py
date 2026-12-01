@@ -244,16 +244,88 @@ def audit_hash(prev: str, record_id, action: str, actor: str, at: str,
 
 
 def last_hash(conn: sqlite3.Connection) -> str:
+    """Tête de chaîne, ou genèse scellée si le journal est encore vierge.
+
+    Une base antérieure à l'enchaînement possède des entrées sans empreinte :
+    elles sont alors scellées une fois pour toutes (voir `sceller_heritage`)
+    et leur sceau sert de point de départ.
+    """
     row = conn.execute("SELECT hash FROM audit ORDER BY id DESC LIMIT 1").fetchone()
-    return row["hash"] if row and row["hash"] else GENESIS
+    if row and row["hash"]:
+        return row["hash"]
+    scellee = conn.execute("SELECT hash FROM audit WHERE action='heritage_scelle' "
+                           "ORDER BY id DESC LIMIT 1").fetchone()
+    return scellee["hash"] if scellee else GENESIS
+
+
+def sceller_heritage(conn: sqlite3.Connection) -> dict | None:
+    """Scelle le journal antérieur à l'enchaînement, sans réécrire son passé.
+
+    Les entrées existantes gardent leur contenu et leur horodatage ; on calcule
+    une empreinte globale de leur état, et on la consigne comme point de départ
+    de la chaîne. Toute modification ultérieure de ces lignes — y compris une
+    suppression — fait diverger le sceau recalculé du sceau consigné : le passé
+    reste donc protégé, sans avoir été falsifié par la migration elle-même.
+    """
+    total = conn.execute("SELECT COUNT(*) c FROM audit").fetchone()["c"]
+    if not total:
+        return None
+    colonnes = {r["name"] for r in conn.execute("PRAGMA table_info(audit)")}
+    if "hash" not in colonnes:
+        conn.execute("ALTER TABLE audit ADD COLUMN prev_hash TEXT")
+        conn.execute("ALTER TABLE audit ADD COLUMN hash TEXT")
+        conn.commit()
+    if conn.execute("SELECT 1 FROM audit WHERE hash IS NOT NULL LIMIT 1").fetchone():
+        return None   # une chaîne existe déjà : rien à sceller
+    h = hashlib.sha256()
+    for row in conn.execute("SELECT id, record_id, action, actor, at, detail "
+                            "FROM audit ORDER BY id"):
+        h.update(f"{row['id']}|{row['record_id']}|{row['action']}|"
+                 f"{row['actor']}|{row['at']}|{row['detail'] or ''}\n".encode())
+    empreinte = h.hexdigest()
+    # on écrit la ligne d'enchaînement directement : `audit()` appartient à
+    # app.py, l'appeler d'ici créerait une dépendance circulaire.
+    at = now_iso()
+    prev = GENESIS
+    detail = f"{total} entrées antérieures scellées — empreinte {empreinte}"
+    h2 = audit_hash(prev, None, "heritage_scelle", "systeme", at, detail)
+    conn.execute("INSERT INTO audit(record_id, action, actor, at, detail, prev_hash, hash) "
+                 "VALUES (?,?,?,?,?,?,?)",
+                 (None, "heritage_scelle", "systeme", at, detail, prev, h2))
+    conn.commit()
+    return {"entrees": total, "empreinte": empreinte}
 
 
 def verify_chain(conn: sqlite3.Connection) -> dict:
-    """Vérifie toute la chaîne. Renvoie le premier point de rupture."""
-    prev = GENESIS
+    """Vérifie toute la chaîne. Renvoie le premier point de rupture.
+
+    Un journal antérieur à l'enchaînement est d'abord authentifié par son
+    sceau (voir `sceller_heritage`), puis la chaîne proprement dite est
+    vérifiée à partir de là.
+    """
+    scelle = conn.execute("SELECT id, detail FROM audit WHERE action='heritage_scelle' "
+                          "ORDER BY id DESC LIMIT 1").fetchone()
+    debut = GENESIS
+    if scelle:
+        attendu = (scelle["detail"] or "").rpartition("empreinte ")[2].strip()
+        h = hashlib.sha256()
+        for row in conn.execute("SELECT id, record_id, action, actor, at, detail "
+                                "FROM audit WHERE id < ? ORDER BY id", (scelle["id"],)):
+            h.update(f"{row['id']}|{row['record_id']}|{row['action']}|"
+                     f"{row['actor']}|{row['at']}|{row['detail'] or ''}\n".encode())
+        if h.hexdigest() != attendu:
+            return {"valide": False, "rupture_a": None,
+                    "entrees": conn.execute("SELECT COUNT(*) c FROM audit").fetchone()["c"],
+                    "detail": "le journal antérieur ne correspond plus à son sceau "
+                              "(une entrée d'avant l'enchaînement a été modifiée "
+                              "ou supprimée)"}
+        debut = conn.execute("SELECT hash FROM audit WHERE id=?",
+                             (scelle["id"],)).fetchone()["hash"]
+    prev = debut
     for row in conn.execute(
             "SELECT id, record_id, action, actor, at, detail, prev_hash, hash "
-            "FROM audit ORDER BY id"):
+            "FROM audit WHERE id > ? ORDER BY id",
+            (scelle["id"] if scelle else 0,)):
         expected = audit_hash(row["prev_hash"] or prev, row["record_id"],
                               row["action"], row["actor"], row["at"],
                               row["detail"] or "")
