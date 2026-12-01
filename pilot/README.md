@@ -26,6 +26,11 @@ Python 3.9+ et sa bibliothèque standard suffisent (SQLite FTS5 est compilé ave
 | Piste d'audit horodatée | `GET /api/records/{id}/audit` |
 | Synchronisation différentielle (VSAT / 3G) | `GET /api/sync?since=<curseur>` |
 | Tableau de bord | `GET /api/stats` |
+| **Parapheur** : visa électronique ou papier | `POST /api/records/{id}/visas` |
+| Annexe de visa (PDF avec paraphes) | `GET /api/records/{id}/parapheur.pdf` |
+| Bordereau à imprimer (QR de rattachement) | `GET /api/records/{id}/bordereau.pdf` |
+| Page de garde du document certifié | `GET /api/records/{id}/garde.pdf` |
+| Page publique de vérification (cible du QR) | `GET /verifier/{id}` |
 
 ## Propriétés vérifiées
 
@@ -36,6 +41,33 @@ Python 3.9+ et sa bibliothèque standard suffisent (SQLite FTS5 est compilé ave
 - interface complète **16,3 Ko** ;
 - synchronisation à vide : **0,1 Ko** transféré ;
 - le noyau **n'ouvre aucune connexion sortante** (contrôle sur les imports du source).
+
+## Le parapheur, en détail
+
+C'est la réponse au blocage n°1 observé sur le terrain : on numérise le stockage sans
+numériser la chaîne de validation, donc les agents impriment, font signer, puis scannent
+pour reclasser. Double travail, donc abandon.
+
+**Visa électronique.** Cliquer « apposer un visa » produit un PDF qui porte le paraphe
+*visible* du valideur : son image de signature s'il en a fourni un PNG, sinon un paraphe
+stylisé dérivé de ses initiales (déterministe, donc vérifiable), accompagné de son nom, sa
+fonction, l'horodatage et une empreinte. Un directeur qui ne voit pas sa signature sur le
+document ne reconnaît pas l'acte : c'est la raison d'être de ce choix.
+
+**Visa papier.** Un document signé à l'encre se déclare avec `type_visa: "papier"`. Il est
+tracé distinctement (filet ambre) et reste rattachable au numérique par le QR.
+
+**Le signataire fait avancer le circuit.** Un visa de rôle `signataire` sur un document
+« visé » le fait passer à « signé » automatiquement : la signature *est* la transition.
+
+**Pont physique → numérique.** Le bordereau imprimable porte un QR contenant l'identifiant
+du document. La liasse est signée à l'encre, puis scannée : le QR permet de rattacher
+automatiquement le scan au bon document, sans recherche manuelle ni erreur de classement.
+
+**Génération sans dépendance.** `qr.py` encode les QR selon ISO/IEC 18004 (validé à
+l'identique contre une implémentation de référence sur 24 cas, et décodé par OpenCV) ;
+`pdfgen.py` produit des PDF 1.4 avec texte positionné, WinAnsiEncoding pour le français
+(é è à ç ô œ) et images tramées. Rien à installer, rien à patcher.
 
 ## Choix de conception, assumés
 

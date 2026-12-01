@@ -21,6 +21,7 @@
 <nav class="tabs" role="tablist">
   <button class="tab active" data-tab="recherche" role="tab">Rechercher</button>
   <button class="tab" data-tab="depot" role="tab">Déposer</button>
+  <button class="tab" data-tab="parapheur" role="tab">Parapheur</button>
   <button class="tab" data-tab="tableau" role="tab">Tableau de bord</button>
   <button class="tab" data-tab="sync" role="tab">Synchronisation</button>
 </nav>
@@ -77,6 +78,41 @@
       <button type="submit">Enregistrer</button>
       <p id="depot-msg" class="msg"></p>
     </form>
+  </section>
+
+  <!-- PARAPHEUR -->
+  <section id="parapheur" class="panel">
+    <div class="card">
+      <h2>Chaîne de validation</h2>
+      <p class="hint">Apposer un visa produit un PDF <em>visible</em> : paraphe, nom,
+         fonction, horodatage et empreinte. Le visa du signataire fait passer le
+         document au statut « signé » automatiquement.</p>
+      <div id="p-visa-form">
+        <div class="grid">
+          <label>Rôle
+            <select id="p-role">
+              <option value="viseur">Viseur</option>
+              <option value="signataire">Signataire</option>
+            </select>
+          </label>
+          <label>Nom et prénom <input id="p-name" placeholder="Marie-Thérèse Ondo"></label>
+          <label>Fonction <input id="p-title" placeholder="Chef de service courrier"></label>
+          <label>Type de visa
+            <select id="p-type">
+              <option value="electronique">Électronique (paraphe apposé)</option>
+              <option value="papier">Papier (signature à l'encre, rattachée par QR)</option>
+            </select>
+          </label>
+        </div>
+        <label>Paraphe scanné (PNG, facultatif)
+          <input id="p-sign" type="file" accept="image/png">
+        </label>
+        <button id="p-visa-btn" type="button">Apposer le visa</button>
+        <p id="p-msg" class="msg"></p>
+      </div>
+    </div>
+    <h2>Documents en attente</h2>
+    <div id="p-list"></div>
   </section>
 
   <!-- TABLEAU DE BORD -->

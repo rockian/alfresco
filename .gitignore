@@ -60,3 +60,7 @@ test-output
 
 # KELI pilot runtime data
 pilot/data/
+
+# Python
+__pycache__/
+*.pyc

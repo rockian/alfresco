@@ -131,6 +131,63 @@ def main():
         audit = json.loads(body)["piste"]
         check("chaque étape est journalisée", len(audit) >= 6, f"{len(audit)} entrées")
 
+        print("\n=== PARAPHEUR : VISA VISIBLE ===")
+        # un document neuf, à viser
+        _, body, _ = http(port, "/api/records", "POST",
+                          json.dumps({"title": "Courrier à viser",
+                                      "body": "note interne"}).encode(),
+                          {"Content-Type": "application/json"})
+        pid = json.loads(body)["id"]
+        st, body, _ = http(port, f"/api/records/{pid}/visas", "POST",
+                           json.dumps({"role": "viseur",
+                                       "signer_name": "Marie-Thérèse Ondo",
+                                       "signer_title": "Chef de service"}).encode(),
+                           {"Content-Type": "application/json"})
+        visa = json.loads(body)
+        check("un visa est enregistré", st == 201 and visa["role"] == "viseur")
+        check("le visa porte une empreinte", len(visa["empreinte"]) == 64)
+
+        # le PDF du parapheur doit être un vrai PDF
+        st, pdf, ms = http(port, f"/api/records/{pid}/parapheur.pdf")
+        check("l'annexe de visa est un PDF", st == 200 and pdf.startswith(b"%PDF"), f"{len(pdf)} o")
+        check("le PDF nomme le signataire", b"Marie-Th" in pdf and b"Ondo" in pdf)
+        check("le PDF contient une image (paraphe/QR)",
+              b"/Subtype /Image" in pdf)
+
+        st, pdf2, _ = http(port, f"/api/records/{pid}/bordereau.pdf")
+        check("le bordereau imprimable est généré",
+              st == 200 and pdf2.startswith(b"%PDF"), f"{len(pdf2)} o")
+
+        st, html, _ = http(port, f"/verifier/{pid}")
+        check("la page de vérification répond", st == 200 and b"INT" in html.upper())
+
+        # le signataire fait avancer le circuit
+        for cible in ("en_traitement", "vise"):
+            http(port, f"/api/records/{pid}/transitions", "POST",
+                 json.dumps({"vers": cible}).encode(), {"Content-Type": "application/json"})
+        http(port, f"/api/records/{pid}/visas", "POST",
+             json.dumps({"role": "signataire", "signer_name": "Jean-Paul Mba"}).encode(),
+             {"Content-Type": "application/json"})
+        _, body, _ = http(port, f"/api/records/{pid}")
+        check("le visa du signataire fait passer à « signé »",
+              json.loads(body)["status"] == "signe")
+
+        # visa papier : tracé comme tel, sans paraphe apposé
+        st, body, _ = http(port, f"/api/records/{pid}/visas", "POST",
+                           json.dumps({"role": "viseur", "signer_name": "Aline Nzue",
+                                       "type_visa": "papier"}).encode(),
+                           {"Content-Type": "application/json"})
+        check("le visa papier est distingué", json.loads(body)["type_visa"] == "papier")
+
+        st, body, _ = http(port, f"/api/records/{pid}/visas")
+        check("la chaîne de visas est restituée", len(json.loads(body)["visas"]) == 3)
+
+        print("\n=== DÉCODAGE DES QR (indépendance du générateur) ===")
+        check("le module QR n'importe aucune dépendance",
+              not any(l.startswith(("import ", "from ")) and "qrcode" in l
+                      for l in open(os.path.join(APP_DIR, "qr.py"), encoding="utf-8").read().splitlines()
+                      if not l.strip().startswith("#")))
+
         print("\n=== SYNCHRONISATION DIFFÉRENTIELLE ===")
         st, body, _ = http(port, "/api/sync?since=1970-01-01T00:00:00Z")
         first = json.loads(body)

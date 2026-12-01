@@ -14,6 +14,7 @@ document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () 
   t.classList.add('active');
   $('#' + t.dataset.tab).classList.add('active');
   if (t.dataset.tab === 'tableau') loadDashboard();
+  if (t.dataset.tab === 'parapheur') loadParapheur();
 }));
 
 const api = async (path, opts = {}) => {
@@ -169,4 +170,71 @@ $('#hash-btn').addEventListener('click', async () => {
       '\nVersion : ' + d.version + ' · Maj : ' + d.updated_at + '\n\n' +
       r.piste.map((a) => a.at + '  ' + a.action + '  par ' + a.actor).join('\n');
   } catch (e) { out.textContent = e.message; }
+});
+
+
+/* ── Parapheur ───────────────────────────────────────────── */
+let P_SELECTED = null;
+
+async function loadParapheur() {
+  const box = $('#p-list');
+  box.innerHTML = '<p class="hint">Chargement…</p>';
+  try {
+    const data = await api('/api/parapheur/a-traiter');
+    if (!data.documents.length) {
+      box.innerHTML = '<p class="hint">Aucun document en attente de visa.</p>';
+      return;
+    }
+    box.innerHTML = data.documents.map((d) => `
+      <article class="doc" data-id="${d.id}">
+        <h3>${esc(d.title)}</h3>
+        <div class="ref">${esc(d.reference || '—')}</div>
+        <div class="meta">
+          <span class="badge status">${esc(LABEL[d.status] || d.status)}</span>
+          <span>${d.visas} visa(s)</span>
+        </div>
+        <div class="actions">
+          <button data-visa="${d.id}">Apposer un visa sur ce document</button>
+          <button class="ghost" data-pdf="${d.id}">Annexe de visa</button>
+          <button class="ghost" data-bord="${d.id}">Bordereau (QR)</button>
+        </div>
+      </article>`).join('');
+
+    box.querySelectorAll('[data-visa]').forEach((b) => b.addEventListener('click', () => {
+      P_SELECTED = b.dataset.visa;
+      document.querySelectorAll('.doc').forEach((el) => el.classList.remove('selected'));
+      b.closest('.doc').classList.add('selected');
+      $('#p-msg').textContent = 'Document ' + P_SELECTED + ' sélectionné. Renseignez un visa ci-dessus.';
+      $('#p-visa-form').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }));
+    box.querySelectorAll('[data-pdf]').forEach((b) => b.addEventListener('click',
+      () => window.open('/api/records/' + b.dataset.pdf + '/parapheur.pdf', '_blank')));
+    box.querySelectorAll('[data-bord]').forEach((b) => b.addEventListener('click',
+      () => window.open('/api/records/' + b.dataset.bord + '/bordereau.pdf', '_blank')));
+  } catch (e) {
+    box.innerHTML = '<p class="msg err">' + esc(e.message) + '</p>';
+  }
+}
+
+$('#p-visa-btn').addEventListener('click', async () => {
+  const msg = $('#p-msg');
+  msg.className = 'msg';
+  if (!P_SELECTED) { msg.className = 'msg err'; msg.textContent = 'Choisissez d\'abord un document ci-dessous.'; return; }
+  const body = {
+    role: $('#p-role').value,
+    signer_name: $('#p-name').value.trim(),
+    signer_title: $('#p-title').value.trim() || null,
+    type_visa: $('#p-type').value,
+    actor: 'agent.web',
+  };
+  if (!body.signer_name) { msg.className = 'msg err'; msg.textContent = 'Le nom est obligatoire.'; return; }
+  msg.textContent = 'Apposition…';
+  try {
+    const v = await api('/api/records/' + P_SELECTED + '/visas', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    msg.textContent = 'Visa apposé : ' + v.signer_name + ' (' + v.role + ') · empreinte ' + v.empreinte.slice(0, 12) + '…';
+    loadParapheur();
+  } catch (e) { msg.className = 'msg err'; msg.textContent = e.message; }
 });

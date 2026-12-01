@@ -37,6 +37,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
+import parapheur
+
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(APP_DIR, "static")
 DEFAULT_DB = os.path.join(APP_DIR, "data", "keli.db")
@@ -100,6 +102,20 @@ CREATE TABLE IF NOT EXISTS audit (
     detail    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_audit_record ON audit(record_id);
+
+CREATE TABLE IF NOT EXISTS visas (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    record_id     INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+    role          TEXT NOT NULL,
+    signer_name   TEXT NOT NULL,
+    signer_title  TEXT,
+    type_visa     TEXT NOT NULL DEFAULT 'electronique',
+    commentaire   TEXT,
+    at            TEXT NOT NULL,
+    signature_png BLOB,
+    empreinte     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_visas_record ON visas(record_id);
 
 CREATE TABLE IF NOT EXISTS blobs (
     record_id INTEGER PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
@@ -306,6 +322,73 @@ def transition(conn: sqlite3.Connection, record_id: int, target: str,
     return get_record(conn, record_id)
 
 
+# ───────────────────────────────────────────────────── parapheur
+
+def add_visa(conn: sqlite3.Connection, record_id: int, payload: dict,
+             signature_png: bytes | None = None) -> dict:
+    """Enregistre un visa et, pour le rôle signataire, certifie le document."""
+    row = conn.execute("SELECT * FROM records WHERE id=?", (record_id,)).fetchone()
+    if not row:
+        raise KeyError(f"document {record_id} introuvable")
+    record = dict(row)
+
+    role = payload.get("role", "viseur")
+    if role not in parapheur.ROLE_LABEL:
+        raise ValueError("rôle invalide : redacteur, viseur ou signataire")
+    name = (payload.get("signer_name") or "").strip()
+    if not name:
+        raise ValueError("le champ 'signer_name' est obligatoire")
+    type_visa = payload.get("type_visa", "electronique")
+    if type_visa not in ("electronique", "papier"):
+        raise ValueError("type_visa invalide : electronique ou papier")
+
+    at = now_iso()
+    empreinte = hashlib.sha256(
+        f"{record_id}|{role}|{name}|{at}|{record.get('sha256') or ''}".encode()
+    ).hexdigest()
+
+    cur = conn.execute(
+        """INSERT INTO visas(record_id, role, signer_name, signer_title, type_visa,
+                             commentaire, at, signature_png, empreinte)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (record_id, role, name, payload.get("signer_title"), type_visa,
+         payload.get("commentaire"), at, signature_png, empreinte),
+    )
+    vid = cur.lastrowid
+    audit(conn, record_id, f"visa:{role}", name,
+          f"{role} par {name} ({type_visa}) empreinte {empreinte[:12]}")
+
+    # le signataire fait avancer le circuit vers « signé »
+    if role == "signataire" and record["status"] == "vise":
+        conn.execute("UPDATE records SET status='signe', updated_at=?, version=version+1 "
+                     "WHERE id=?", (at, record_id))
+        audit(conn, record_id, "transition:vise->signe", name, "visa du signataire")
+    conn.commit()
+
+    visa = dict(conn.execute("SELECT * FROM visas WHERE id=?", (vid,)).fetchone())
+    visa.pop("signature_png", None)
+    return visa
+
+
+def list_visas(conn: sqlite3.Connection, record_id: int) -> list[dict]:
+    rows = conn.execute(
+        """SELECT id, record_id, role, signer_name, signer_title, type_visa,
+                  commentaire, at, empreinte, (signature_png IS NOT NULL) AS a_image
+           FROM visas WHERE record_id=? ORDER BY id""", (record_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def visas_raw(conn: sqlite3.Connection, record_id: int) -> list[dict]:
+    """Version interne, avec l'image de signature (pour le rendu PDF)."""
+    rows = conn.execute("SELECT * FROM visas WHERE record_id=? ORDER BY id",
+                        (record_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def verify_url(record: dict) -> str:
+    return f"https://ged.example.ga/verifier/{record['id']}"
+
+
 def sync_delta(conn: sqlite3.Connection, since: str, limit: int = 200) -> dict:
     """Synchronisation différentielle : ne transporte que ce qui a changé.
 
@@ -351,6 +434,36 @@ def stats(conn: sqlite3.Connection) -> dict:
 
 def json_bytes(obj) -> bytes:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+
+def parse_multipart(body: bytes, content_type: str) -> dict:
+    """Décodeur multipart/form-data minimal (une seule image attendue).
+
+    Réimplémenté pour rester sans dépendance : on n'a besoin que de récupérer
+    un fichier PNG et quelques champs texte. Toute anomalie renvoie un
+    dictionnaire vide plutôt que de lever une exception.
+    """
+    marker = "boundary="
+    if marker not in content_type:
+        return {}
+    boundary = content_type.split(marker, 1)[1].strip().strip('"')
+    delim = b"--" + boundary.encode()
+    out: dict = {}
+    for part in body.split(delim):
+        if not part.strip() or part.strip() == b"--":
+            continue
+        head, _, data = part.partition(b"\r\n\r\n")
+        if not _:
+            continue
+        m = re.search(rb'name="([^"]+)"', head)
+        if not m:
+            continue
+        name = m.group(1).decode("utf-8", "replace")
+        fname = re.search(rb'filename="([^"]*)"', head)
+        data = data.rstrip(b"\r\n")
+        out[name] = {"filename": fname.group(1).decode() if fname else None, "data": data}
+    return out
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -432,6 +545,48 @@ class Handler(BaseHTTPRequestHandler):
                         "SELECT * FROM audit WHERE record_id=? ORDER BY id", (int(m.group(1)),)
                     ).fetchall()
                     return self._json(200, {"piste": [dict(r) for r in rows]})
+            if path == "/api/parapheur/a-traiter":
+                with connect(self.db_path) as conn:
+                    rows = conn.execute(
+                        """SELECT r.id, r.reference, r.title, r.status, r.updated_at,
+                                  (SELECT COUNT(*) FROM visas v WHERE v.record_id=r.id) AS visas
+                           FROM records r
+                           WHERE r.deleted=0 AND r.status IN ('recu','en_traitement','vise')
+                           ORDER BY r.updated_at DESC LIMIT 50""").fetchall()
+                    return self._json(200, {"documents": [dict(x) for x in rows]})
+            m = re.fullmatch(r"/api/records/(\d+)/visas", path)
+            if m:
+                with connect(self.db_path) as conn:
+                    rid = int(m.group(1))
+                    get_record(conn, rid)          # 404 si absent
+                    return self._json(200, {"visas": list_visas(conn, rid)})
+            m = re.fullmatch(r"/api/records/(\d+)/parapheur\.pdf", path)
+            if m:
+                with connect(self.db_path) as conn:
+                    rid = int(m.group(1))
+                    record = get_record(conn, rid)
+                    pdf = parapheur.annexe_signatures(record, visas_raw(conn, rid))
+                return self._send(200, pdf, ctype="application/pdf", extra={
+                    "Content-Disposition": f'inline; filename="annexe-visa-{rid}.pdf"'})
+            m = re.fullmatch(r"/api/records/(\d+)/bordereau\.pdf", path)
+            if m:
+                with connect(self.db_path) as conn:
+                    rid = int(m.group(1))
+                    record = get_record(conn, rid)
+                    pdf = parapheur.bordereau_impression(record, verify_url(record))
+                return self._send(200, pdf, ctype="application/pdf", extra={
+                    "Content-Disposition": f'attachment; filename="bordereau-{rid}.pdf"'})
+            m = re.fullmatch(r"/api/records/(\d+)/garde\.pdf", path)
+            if m:
+                with connect(self.db_path) as conn:
+                    rid = int(m.group(1))
+                    record = get_record(conn, rid)
+                    pdf = parapheur.page_de_garde(record, verify_url(record))
+                return self._send(200, pdf, ctype="application/pdf", extra={
+                    "Content-Disposition": f'inline; filename="garde-{rid}.pdf"'})
+            m = re.fullmatch(r"/verifier/(\d+)", path)
+            if m:
+                return self._page_verification(int(m.group(1)))
             m = re.fullmatch(r"/api/records/(\d+)/file", path)
             if m:
                 with connect(self.db_path) as conn:
@@ -476,6 +631,24 @@ class Handler(BaseHTTPRequestHandler):
                 actor = self.headers.get("X-Actor") or "agent"
                 with connect(self.db_path) as conn:
                     return self._json(201, attach_file(conn, int(m.group(1)), raw, filename, actor))
+            m = re.fullmatch(r"/api/records/(\d+)/visas", path)
+            if m:
+                ctype = self.headers.get("Content-Type") or ""
+                signature = None
+                if ctype.startswith("multipart/form-data"):
+                    parts = parse_multipart(self._body(), ctype)
+                    payload = {k: v["data"].decode("utf-8", "replace")
+                               for k, v in parts.items() if v["filename"] is None}
+                    if "signature" in parts and parts["signature"]["filename"]:
+                        signature = parts["signature"]["data"]
+                        if not signature.startswith(b"\x89PNG"):
+                            raise ValueError("le paraphe doit être un fichier PNG")
+                else:
+                    payload = self._json_body()
+                payload.pop("signature_png_base64", None)
+                with connect(self.db_path) as conn:
+                    return self._json(201, add_visa(conn, int(m.group(1)), payload,
+                                                    signature))
             m = re.fullmatch(r"/api/records/(\d+)/transitions", path)
             if m:
                 payload = self._json_body()
@@ -493,6 +666,58 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(400, str(exc))
         except Exception as exc:  # pragma: no cover
             return self._err(500, f"erreur interne : {exc}")
+
+    def _page_verification(self, record_id: int):
+        """Page publique cible du QR : prouve l'authenticité d'un document."""
+        try:
+            with connect(self.db_path) as conn:
+                record = get_record(conn, record_id)
+                visas = list_visas(conn, record_id)
+                blob = conn.execute("SELECT data FROM blobs WHERE record_id=?",
+                                    (record_id,)).fetchone()
+        except KeyError:
+            return self._send(404, b"<h1>Document introuvable</h1>",
+                              ctype="text/html; charset=utf-8")
+
+        # l'empreinte du fichier est recalculée : c'est la vérification
+        conforme = None
+        if blob:
+            actuel = hashlib.sha256(bytes(blob["data"])).hexdigest()
+            conforme = (actuel == record.get("sha256"))
+        etat = ("—" if conforme is None else
+                ("CONFORME" if conforme else "ALTÉRÉ"))
+        couleur = ("#8fa89b" if conforme is None else
+                   ("#2fbf71" if conforme else "#e2584d"))
+
+        lignes = "".join(
+            f"<tr><td>{v['role']}</td><td>{v['signer_name']}</td>"
+            f"<td>{v['at'][:16].replace('T',' ')}</td>"
+            f"<td>{v['type_visa']}</td></tr>" for v in visas) or \
+            "<tr><td colspan=4>Aucun visa.</td></tr>"
+
+        html = f"""<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vérification {record.get('reference','')}</title>
+<style>body{{background:#0e1512;color:#e8f0ec;font:15px/1.6 system-ui,sans-serif;
+margin:0;padding:22px;max-width:760px}}.k{{background:#14201b;border:1px solid #22322a;
+border-radius:12px;padding:18px;margin-bottom:14px}}h1{{font-size:19px;margin:0 0 4px}}
+.tag{{color:#8fa89b;font-size:12px}}.v{{font-size:22px;font-weight:700;color:{couleur}}}
+table{{width:100%;border-collapse:collapse;font-size:13px}}td,th{{text-align:left;
+padding:7px 6px;border-bottom:1px solid #22322a}}code{{font-family:ui-monospace,monospace;
+font-size:11.5px;word-break:break-all;color:#8fa89b}}</style></head><body>
+<div class="k"><div class="tag">RÉPUBLIQUE GABONAISE — GESTION DOCUMENTAIRE</div>
+<h1>{record.get('reference','')}</h1>
+<div style="color:#8fa89b">{record.get('title','')}</div></div>
+<div class="k"><div class="tag">INTÉGRITÉ DU FICHIER</div>
+<div class="v">{etat}</div>
+<div class="tag">Empreinte consignée</div>
+<code>{record.get('sha256') or 'sans fichier joint'}</code></div>
+<div class="k"><div class="tag">CHAÎNE DE VALIDATION</div>
+<table><tr><th>Rôle</th><th>Nom</th><th>Date</th><th>Type</th></tr>{lignes}</table></div>
+<div class="k"><div class="tag">STATUT</div>{record.get('status','').replace('_',' ')}
+· version {record.get('version',1)}</div>
+</body></html>"""
+        return self._send(200, html.encode("utf-8"), ctype="text/html; charset=utf-8")
 
     # ── fichiers statiques (l'interface) ─────────────────────
     def _serve_static(self, path: str):
