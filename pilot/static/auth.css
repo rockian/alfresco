@@ -141,3 +141,28 @@
 #eml-form input[type=file]{padding:9px;font-size:.8rem}
 #courrier-adresse{font-size:.78rem}
 .doc .dossier{color:#8fa89b;font-size:.72rem}
+
+/* ── Formulaire à trois champs ───────────────────────────── */
+.trois{display:grid;gap:.8rem}
+@media (min-width:640px){.trois{grid-template-columns:1fr 1.6fr 1fr;align-items:end}}
+.plus{margin-top:.9rem;border-top:1px solid var(--line);padding-top:.7rem}
+.plus summary{cursor:pointer;font-size:.8rem;color:#8fa89b;list-style:none}
+.plus summary::-webkit-details-marker{display:none}
+.plus summary::before{content:'▸ ';}
+.plus[open] summary::before{content:'▾ ';}
+.plus .grid{margin-top:.8rem}
+.trois input[type=file]{font-size:.78rem;padding:9px}
+
+/* ── Écran de taxonomie ──────────────────────────────────── */
+.type-ligne{display:grid;grid-template-columns:1fr 5.5rem auto;gap:.5rem;
+  align-items:center;padding:.55rem 0;border-bottom:1px solid var(--line)}
+.type-ligne:last-child{border-bottom:0}
+.type-ligne.inactif{opacity:.45}
+.type-lib{display:grid;line-height:1.25}
+.type-lib strong{font-size:.88rem;font-weight:600}
+.type-lib em{font-style:normal;font-size:.68rem;color:#8fa89b;
+  font-family:ui-monospace,monospace}
+.type-prefixe{padding:.36rem .45rem !important;font-size:.8rem;text-align:center;
+  font-family:ui-monospace,monospace}
+.type-ligne button{padding:.36rem .55rem;font-size:.72rem;width:auto}
+#type-form .grid{grid-template-columns:1fr}

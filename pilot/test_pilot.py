@@ -615,6 +615,110 @@ def _corps(port, db, tmp, proc):
                                     "Courrier Arrivée", "scanner")
         check("un scan sans QR crée un document distinct", sans["id"] != cible)
 
+        print("\n=== TAXONOMIE FRANÇAISE RÉGLABLE ===")
+        import re
+        st, body, _, _ = http(port, "/api/types", session=SESSIONS["marie"])
+        types = json.loads(body)["types"]
+        codes = [t["code"] for t in types]
+        check("la taxonomie par défaut est française",
+              {"courrier", "facture", "note", "circulaire", "decision"} <= set(codes),
+              f"{len(types)} types")
+        check("chaque type porte un préfixe de référence",
+              all(t["prefixe"] for t in types))
+
+        # dépôt : la référence suit le registre administratif
+        refs = []
+        for _ in range(3):
+            st, body, _, _ = http(port, "/api/records", "POST",
+                                  json.dumps({"title": "Courrier de test",
+                                              "doc_type": "courrier"}).encode(),
+                                  {"Content-Type": "application/json"},
+                                  session=SESSIONS["aline"])
+            refs.append(json.loads(body)["reference"])
+        check("la référence suit le format préfixe/année/numéro",
+              all(re.fullmatch(r"CA/\d{4}/\d{4}", r) for r in refs), refs[0])
+        check("la séquence est continue", 
+              [int(r.split("/")[2]) for r in refs] ==
+              list(range(int(refs[0].split("/")[2]), int(refs[0].split("/")[2]) + 3)),
+              " → ".join(refs))
+        st, body, _, _ = http(port, "/api/records", "POST",
+                              json.dumps({"title": "Facture", "doc_type": "facture"}).encode(),
+                              {"Content-Type": "application/json"}, session=SESSIONS["aline"])
+        fac = json.loads(body)
+        check("un autre type a sa propre séquence", fac["reference"].startswith("FAC/"),
+              fac["reference"])
+        check("le dossier de rangement est déduit du type",
+              fac["folder_path"] == "Pièces Comptables", fac["folder_path"])
+
+        # concurrence : 40 dépôts simultanés ne doivent pas collisionner
+        import threading as _th
+        obtenues, verrou = [], _th.Lock()
+
+        def deposer():
+            with keli.connect(db) as c:
+                r = keli.prochaine_reference(c, "note")
+            with verrou:
+                obtenues.append(r)
+
+        fils = [_th.Thread(target=deposer) for _ in range(40)]
+        [f.start() for f in fils]
+        [f.join(timeout=20) for f in fils]
+        check("40 prises de numéro simultanées ne collisionnent pas",
+              len(set(obtenues)) == 40, f"{len(set(obtenues))} distinctes")
+
+        # administration : création, modification, désactivation
+        st, body, _, _ = http(port, "/api/types", "POST",
+                              json.dumps({"code": "convention",
+                                          "libelle": "Convention de partenariat",
+                                          "prefixe": "CONV"}).encode(),
+                              {"Content-Type": "application/json"}, session=SESSIONS["marie"])
+        check("un viseur ne peut pas créer de type (403)", st == 403, f"HTTP {st}")
+        st, body, _, _ = http(port, "/api/types", "POST",
+                              json.dumps({"code": "convention",
+                                          "libelle": "Convention de partenariat",
+                                          "prefixe": "CONV"}).encode(),
+                              {"Content-Type": "application/json"})
+        check("l'administrateur crée un type", st == 201, f"HTTP {st}")
+        st, body, _, _ = http(port, "/api/records", "POST",
+                              json.dumps({"title": "Convention ANINF",
+                                          "doc_type": "convention"}).encode(),
+                              {"Content-Type": "application/json"}, session=SESSIONS["aline"])
+        check("le type créé produit sa propre référence",
+              json.loads(body)["reference"] == f"CONV/{time.strftime('%Y')}/0001",
+              json.loads(body)["reference"])
+        st, body, _, _ = http(port, "/api/types/marche", "POST",
+                              json.dumps({"actif": False}).encode(),
+                              {"Content-Type": "application/json"})
+        check("l'administrateur désactive un type",
+              st == 200 and json.loads(body)["actif"] == 0)
+        st, body, _, _ = http(port, "/api/types", "POST",
+                              json.dumps({"code": "courrier", "libelle": "Doublon"}).encode(),
+                              {"Content-Type": "application/json"})
+        check("un code existant est refusé (400)", st == 400, f"HTTP {st}")
+
+        print("\n=== REPRISE DES SÉQUENCES SUR UNE BASE EXISTANTE ===")
+        # base qui contient déjà des références « à la main »
+        veille2 = os.path.join(tmp, "registre.db")
+        with keli.connect(veille2) as c:
+            c.executescript(keli.SCHEMA)
+            keli.ensure_root_folders(c)
+            keli.ensure_taxonomie(c)
+            for ref, titre in [("Courrier arrivé n° 0432/2026/SGG", "Demande d'agrément"),
+                               ("CA/2026/0007", "Courrier saisi au registre")]:
+                c.execute("INSERT INTO records(reference, title, doc_type, updated_at) "
+                          "VALUES (?,?,?,?)", (ref, titre, "courrier", keli.now_iso()))
+            c.commit()
+            corriges = keli.reprendre_sequences(c)
+            ref_courrier = keli.prochaine_reference(c, "courrier")
+            ref_facture = keli.prochaine_reference(c, "facture")
+            seq = {t["code"]: t["numero"] for t in keli.liste_types(c)}
+        check("la séquence repart après le plus grand numéro connu",
+              ref_courrier == f"CA/{time.strftime('%Y')}/0433", ref_courrier)
+        check("le numéro « à la main » 0432/2026 est reconnu",
+              int(ref_courrier.split("/")[2]) > 432)
+        check("un autre type ne hérite pas du numéro du courrier",
+              ref_facture == f"FAC/{time.strftime('%Y')}/0001", ref_facture)
+
         print("\n=== BOÎTE AUX LETTRES ENTRANTE ===")
         import mailbox as _mbox
         from email.message import EmailMessage as _EM

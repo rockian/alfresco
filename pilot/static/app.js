@@ -20,6 +20,7 @@ document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () 
   if (t.dataset.tab === 'parapheur') loadParapheur();
   if (t.dataset.tab === 'reseau') loadReseau();
   if (t.dataset.tab === 'courrier') loadCourrier();
+  if (t.dataset.tab === 'taxonomie') loadTaxonomie();
 }));
 
 const api = async (path, opts = {}) => {
@@ -83,6 +84,87 @@ const docCard = (d, extrait) => `
     ${extrait ? `<div class="extrait">${extrait}</div>` : ''}
   </article>`;
 
+/* ── Taxonomie : écran d'administration ───────────────────── */
+async function loadTaxonomie() {
+  const box = $('#types-liste');
+  const annee = new Date().getFullYear();
+  try {
+    const d = await api('/api/types');
+    const types = d.types || [];
+    box.innerHTML = types.map((t) => `
+      <div class="type-ligne${t.actif ? '' : ' inactif'}" data-code="${esc(t.code)}">
+        <div class="type-lib">
+          <strong>${esc(t.libelle)}</strong>
+          <em>${esc(t.prefixe)}/${annee}/${String(t.numero).padStart(4, '0')}</em>
+        </div>
+        <input class="type-prefixe" value="${esc(t.prefixe)}" maxlength="8"
+               aria-label="Préfixe de ${esc(t.libelle)}">
+        <button class="type-actif" data-actif="${t.actif}">
+          ${t.actif ? 'Désactiver' : 'Réactiver'}
+        </button>
+      </div>`).join('') || '<p class="hint">Aucun type.</p>';
+
+    box.querySelectorAll('.type-ligne').forEach((ligne) => {
+      const code = ligne.dataset.code;
+      ligne.querySelector('.type-actif').addEventListener('click', async (ev) => {
+        const actif = ev.target.dataset.actif === '1';
+        try {
+          await api('/api/types/' + code, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ actif: !actif }),
+          });
+          loadTaxonomie();
+          chargerTypes();
+        } catch (e) { alert(e.message); }
+      });
+      ligne.querySelector('.type-prefixe').addEventListener('change', async (ev) => {
+        try {
+          await api('/api/types/' + code, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prefixe: ev.target.value.trim() }),
+          });
+          loadTaxonomie();
+        } catch (e) { alert(e.message); loadTaxonomie(); }
+      });
+    });
+  } catch (e) { box.innerHTML = '<p class="msg err">' + esc(e.message) + '</p>'; }
+}
+
+$('#type-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  const msg = $('#type-msg');
+  msg.className = 'msg';
+  msg.textContent = 'Création…';
+  try {
+    const t = await api('/api/types', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code: f.code.value.trim().toLowerCase(),
+        libelle: f.libelle.value.trim(),
+        prefixe: f.prefixe.value.trim() || null,
+      }),
+    });
+    msg.textContent = 'Type « ' + t.libelle + ' » créé (préfixe ' + t.prefixe + ').';
+    f.reset();
+    loadTaxonomie();
+    chargerTypes();
+  } catch (e) { msg.className = 'msg err'; msg.textContent = e.message; }
+});
+
+/* ── Taxonomie : les types sont ceux que l'administration a retenus ── */
+async function chargerTypes() {
+  const select = $('#depot-type');
+  if (!select) return;
+  try {
+    const d = await api('/api/types');
+    const actifs = (d.types || []).filter((t) => t.actif);
+    select.innerHTML = actifs.map((t) =>
+      '<option value="' + esc(t.code) + '">' + esc(t.libelle) + '</option>').join('');
+  } catch (e) { /* le formulaire reste utilisable avec les valeurs par défaut */ }
+}
+chargerTypes();
+
 /* ── Dépôt ───────────────────────────────────────────────── */
 $('#depot-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
@@ -91,10 +173,12 @@ $('#depot-form').addEventListener('submit', async (ev) => {
   msg.className = 'msg';
   msg.textContent = 'Enregistrement…';
   const payload = {
-    title: f.title.value, reference: f.reference.value || null,
-    doc_type: f.doc_type.value, correspondent: f.correspondent.value || null,
-    doc_date: f.doc_date.value || null, classification: f.classification.value,
-    body: f.body.value || null,
+    title: f.title.value, reference: (f.reference && f.reference.value) || null,
+    doc_type: f.doc_type.value,
+    correspondent: (f.correspondent && f.correspondent.value) || null,
+    doc_date: (f.doc_date && f.doc_date.value) || null,
+    classification: f.classification ? f.classification.value : 'interne',
+    body: (f.body && f.body.value) || null,
   };
   try {
     const rec = await api('/api/records', {

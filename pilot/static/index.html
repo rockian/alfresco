@@ -26,6 +26,7 @@
   <button class="tab" data-tab="tableau" role="tab">Tableau de bord</button>
   <button class="tab" data-tab="reseau" role="tab">Lecteur réseau</button>
   <button class="tab" data-tab="courrier" role="tab">Boîte aux lettres</button>
+  <button class="tab" data-tab="taxonomie" role="tab" id="tab-taxonomie">Taxonomie</button>
   <button class="tab" data-tab="sync" role="tab">Synchronisation</button>
 </nav>
 
@@ -46,40 +47,40 @@
     <div id="results"></div>
   </section>
 
-  <!-- DEPOT -->
+  <!-- DEPOT : trois champs, le reste est déduit -->
   <section id="depot" class="panel">
     <form id="depot-form" class="card">
-      <h2>Enregistrer un document</h2>
-      <div class="grid">
-        <label>Objet <input name="title" required placeholder="Courrier arrivé n° …"></label>
-        <label>Référence <input name="reference" placeholder="auto si vide"></label>
-        <label>Type
-          <select name="doc_type">
-            <option value="courrier">Courrier</option>
-            <option value="note">Note</option>
-            <option value="circulaire">Circulaire</option>
-            <option value="decision">Décision</option>
-            <option value="rapport">Rapport</option>
-          </select>
+      <h2>Enregistrer une pièce</h2>
+      <p class="hint">Trois renseignements suffisent. La référence, le dossier et la
+        date sont attribués automatiquement.</p>
+      <div class="trois">
+        <label>Type de pièce
+          <select name="doc_type" id="depot-type" required></select>
         </label>
-        <label>Correspondant <input name="correspondent" placeholder="Ministère, société…"></label>
-        <label>Date du document <input name="doc_date" type="date"></label>
-        <label>Classification
-          <select name="classification">
-            <option value="public">Public</option>
-            <option value="interne" selected>Interne</option>
-            <option value="confidentiel">Confidentiel</option>
-          </select>
-        </label>
+        <label>Objet <input name="title" required placeholder="Demande d'agrément…"></label>
+        <label>Pièce jointe <input name="file" type="file"></label>
       </div>
-      <label>Contenu / résumé
-        <textarea name="body" rows="4" placeholder="Texte indexé pour la recherche plein texte"></textarea>
-      </label>
-      <label>Pièce jointe (facultatif)
-        <input name="file" type="file">
-      </label>
       <button type="submit">Enregistrer</button>
       <p id="depot-msg" class="msg"></p>
+
+      <details class="plus">
+        <summary>Renseignements complémentaires (facultatifs)</summary>
+        <div class="grid">
+          <label>Correspondant <input name="correspondent" placeholder="Ministère, société…"></label>
+          <label>Date du document <input name="doc_date" type="date"></label>
+          <label>Référence imposée <input name="reference" placeholder="laisser vide"></label>
+          <label>Classification
+            <select name="classification">
+              <option value="public">Public</option>
+              <option value="interne" selected>Interne</option>
+              <option value="confidentiel">Confidentiel</option>
+            </select>
+          </label>
+        </div>
+        <label>Résumé indexé
+          <textarea name="body" rows="3" placeholder="Texte cherché plus tard"></textarea>
+        </label>
+      </details>
     </form>
   </section>
 
@@ -175,6 +176,35 @@
       <pre id="hash-out" class="mono"></pre>
     </div>
   </section>
+  <!-- TAXONOMIE (administrateur) -->
+  <section id="taxonomie" class="panel">
+    <div class="card">
+      <h2>Types de pièces</h2>
+      <p class="hint">
+        Ce sont les choix proposés à l'agent au dépôt. Chaque type porte un préfixe :
+        la référence devient <code>CA/2026/0001</code>. La numérotation repart à 1
+        chaque année, comme un registre. Désactiver un type ne supprime aucun document :
+        il cesse simplement d'être proposé.
+      </p>
+      <div id="types-liste"><p class="hint">Chargement…</p></div>
+    </div>
+
+    <div class="card">
+      <h2>Ajouter un type</h2>
+      <form id="type-form">
+        <div class="grid">
+          <label>Code interne <input name="code" required placeholder="convention"
+                 pattern="[a-z0-9_]{2,24}" autocomplete="off"></label>
+          <label>Libellé affiché <input name="libelle" required
+                 placeholder="Convention de partenariat"></label>
+          <label>Préfixe de référence <input name="prefixe" placeholder="CONV" maxlength="8"></label>
+        </div>
+        <button type="submit">Créer le type</button>
+        <p class="msg" id="type-msg" role="status"></p>
+      </form>
+    </div>
+  </section>
+
   <!-- BOÎTE AUX LETTRES -->
   <section id="courrier" class="panel">
     <div class="card">

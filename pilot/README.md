@@ -9,7 +9,7 @@ Le raisonnement complet est dans [`../docs/ADOPTION_GABON.md`](../docs/ADOPTION_
 
 ```bash
 python3 pilot/app.py            # http://localhost:8080
-python3 pilot/test_pilot.py     # 125 vérifications, ~7 s
+python3 pilot/test_pilot.py     # 140 vérifications, ~14 s
 python3 pilot/test_imap.py      # 21 vérifications du dialogue IMAP
 ```
 
@@ -49,6 +49,7 @@ Python 3.9+ et sa bibliothèque standard suffisent (SQLite FTS5 est compilé ave
 | **WebDAV** : lister, déposer, déplacer | `PROPFIND` `PUT` `GET` `MOVE` `MKCOL` `DELETE` |
 | Arborescence + état du dossier surveillé | `GET /api/arborescence` |
 | **Rattachement par QR** (scan entrant) | automatique à l'ingestion |
+| **Taxonomie** : lire, créer, modifier, désactiver | `GET` `POST /api/types` · `POST /api/types/{code}` |
 | **Boîte aux lettres** : état, derniers reçus | `GET /api/courriels` |
 | Import d'un message `.eml` | `POST /api/courriels` |
 
@@ -165,6 +166,73 @@ fonctionne que sur des images synthétiques.
 | Taches aléatoires simulant une photocopie | **5/6** |
 | Correction Reed-Solomon (1, 2 et 3 erreurs) | **6/6** à chaque palier |
 | Détection des repères sur image 370×370 | 3 centres, module exact |
+
+## Trois champs, et la taxonomie que l'administration choisit
+
+**Le problème.** Un formulaire à huit champs obligatoires est la première cause
+d'abandon : l'agent doit deviner un type, une classification, une date, un
+correspondant avant d'avoir enregistré quoi que ce soit. Le pilote demandait tout cela.
+
+**Ce qui est demandé** : le type de pièce, l'objet, la pièce jointe. Rien d'autre.
+Les autres renseignements existent, repliés sous « Renseignements complémentaires » —
+ils ne bloquent jamais.
+
+Et ce qui n'est plus demandé est **déduit** :
+
+| Ce qui était demandé | Ce qui le remplace |
+|---|---|
+| la référence | `CA/2026/0001` — préfixe du type, séquence annuelle |
+| le dossier de classement | déduit du type (facture → Pièces Comptables) |
+| la date | date d'enregistrement |
+| la classification | `interne` par défaut, modifiable |
+
+### La taxonomie appartient à l'administration
+
+Les types ne sont pas figés dans le code : ils vivent dans la table `types_document`
+et se règlent à l'écran **Taxonomie** (réservé au rôle administrateur).
+
+| Code | Libellé | Préfixe | Dossier |
+|---|---|---|---|
+| `courrier` | Courrier | CA | Courrier Arrivée |
+| `courrier_dep` | Courrier départ | CD | Courrier Départ |
+| `note` | Note de service | NS | Courrier Départ |
+| `circulaire` | Circulaire | CIRC | Courrier Départ |
+| `decision` | Décision | DEC | Courrier Départ |
+| `facture` | Facture | FAC | Pièces Comptables |
+| `marche` | Marché public | MP | Marchés & Contrats |
+| `contrat` | Contrat | CTR | Marchés & Contrats |
+| `personnel` | Pièce du personnel | RH | Ressources Humaines |
+| `rapport` | Rapport | RAP | Courrier Arrivée |
+| `recu` | Reçu de versement | VR | Pièces Comptables |
+
+L'administrateur peut **créer** un type (`convention` → préfixe `CONV`), **changer** un
+préfixe, **désactiver** un type. Désactiver ne supprime aucun document : le type cesse
+d'être proposé, les pièces déjà classées le restent.
+
+```bash
+curl -b jar -X POST localhost:8080/api/types \
+  -H 'Content-Type: application/json' \
+  -d '{"code":"convention","libelle":"Convention de partenariat","prefixe":"CONV"}'
+```
+
+### La référence suit le registre, pas l'ordinateur
+
+`KELI-2026-000007` est une référence de logiciel. `CA/2026/0007` est une référence de
+bureau d'ordre : c'est ce qu'un agent inscrit dans un registre, ce qu'un destinataire cite
+au téléphone, et ce qu'un contrôleur rapproche d'une pièce comptable. La séquence repart à
+1 chaque année, comme un registre papier.
+
+Deux propriétés vérifiées :
+
+- **Aucun numéro délivré deux fois**, y compris sous concurrence : 40 dépôts simultanés
+  produisent 40 références distinctes et continues (la base arbitre par un `UPDATE`
+  conditionnel, pas par une lecture préalable).
+- **Reprise sur une base existante** : les références « à la main » comme
+  `0432/2026/SGG` ou `CA/2026/0007` sont reconnues, et la séquence repart au-delà du plus
+  grand numéro trouvé. Sans cette reprise, le registre aurait redémarré à 1 et délivré
+  deux fois le même numéro — l'erreur la plus coûteuse dans un bureau d'ordre, parce
+  qu'elle est invisible. Le motif `NUMÉRO/ANNÉE` n'est appliqué qu'au courrier : sans cela,
+  une facture aurait hérité du numéro du courrier.
 
 ## Authentification et traçabilité des acteurs
 

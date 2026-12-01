@@ -249,7 +249,7 @@ personnalisation promise, c'est la zone 3.
 
 ### 5.2 Ce que le prototype démontre (mesuré, pas promis)
 
-Résultats de `python3 pilot/test_pilot.py` — **125 vérifications, 125 réussies** — et de
+Résultats de `python3 pilot/test_pilot.py` — **140 vérifications, 140 réussies** — et de
 `python3 pilot/test_imap.py` — **21 vérifications** :
 
 | Propriété | Mesure |
@@ -272,8 +272,12 @@ des accents sont dans le code (fonction `stem_fr`, 10 lignes).
 
 Fonctions couvertes par le prototype :
 
-- **dépôt** d'un document avec métadonnées administratives (référence auto-générée, type,
-  correspondant, date, classification) ;
+- **dépôt en trois champs** (type, objet, pièce) : la référence `CA/2026/0001`, le dossier
+  de classement et la date sont déduits — un formulaire à huit champs obligatoires est la
+  première cause d'abandon ;
+- **taxonomie réglée par l'administration**, en français : *Courrier Arrivée*, *Courrier
+  Départ*, *Pièces Comptables*, *Marchés & Contrats*, *Ressources Humaines*, avec création,
+  renommage et désactivation des types sans toucher au code ;
 - **indexation automatique** du texte extrait des pièces jointes ;
 - **recherche** plein texte insensible aux accents et à la casse, avec extraits surlignés ;
 - **cloisonnement des habilitations** (public / interne / confidentiel) appliqué **dans la

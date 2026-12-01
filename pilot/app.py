@@ -141,6 +141,18 @@ CREATE TABLE IF NOT EXISTS courriels (
     motif       TEXT
 );
 
+-- Taxonomie des pièces : l'administration choisit ses types, ses préfixes
+-- de référence et la séquence annuelle. Rien n'est figé dans le code.
+CREATE TABLE IF NOT EXISTS types_document (
+    code        TEXT PRIMARY KEY,          -- identifiant interne stable
+    libelle     TEXT NOT NULL,             -- ce que l'agent voit
+    prefixe     TEXT NOT NULL DEFAULT '',  -- préfixe de référence
+    numero      INTEGER NOT NULL DEFAULT 1,-- prochain numéro de la séquence
+    annee       INTEGER NOT NULL DEFAULT 0,-- année de la séquence en cours
+    actif       INTEGER NOT NULL DEFAULT 1,
+    ordre       INTEGER NOT NULL DEFAULT 0 -- ordre d'affichage
+);
+
 CREATE TABLE IF NOT EXISTS folders (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     path       TEXT NOT NULL UNIQUE,        -- ex. "Courrier Arrivée/2026"
@@ -208,6 +220,8 @@ def init_db(db_path: str) -> None:
             conn.execute("ALTER TABLE records ADD COLUMN folder_path TEXT NOT NULL DEFAULT ''")
             conn.commit()
         ensure_root_folders(conn)
+        ensure_taxonomie(conn)
+        reprendre_sequences(conn)
         # migration : chaîne d'audit sur une base existante
         acols = {r["name"] for r in conn.execute("PRAGMA table_info(audit)")}
         if "hash" not in acols:
@@ -295,7 +309,11 @@ def create_record(conn: sqlite3.Connection, payload: dict) -> dict:
     rid = cur.lastrowid
     if not payload.get("reference"):
         conn.execute("UPDATE records SET reference=? WHERE id=?",
-                     (f"KELI-{ts[:4]}-{rid:06d}", rid))
+                     (prochaine_reference(conn, payload.get("doc_type", "courrier")), rid))
+    # règle d'héritage : le type choisit le dossier, l'agent ne le choisit pas
+    if not payload.get("folder_path"):
+        conn.execute("UPDATE records SET folder_path=? WHERE id=? AND folder_path=''",
+                     (dossier_par_defaut(conn, payload.get("doc_type", "courrier")), rid))
     audit(conn, rid, "creation", payload.get("_actor", "inconnu"), title)
     conn.commit()
     return get_record(conn, rid)
@@ -474,6 +492,23 @@ def verify_url(record: dict) -> str:
 ROOT_FOLDERS = ["Courrier Arrivée", "Courrier Départ", "Pièces Comptables",
                 "Ressources Humaines", "Marchés & Contrats"]
 
+# Taxonomie par défaut : celle d'une administration gabonaise, en français.
+# Elle est modifiable depuis l'administration — ce n'est qu'un point de départ.
+TYPES_DEFAUT = [
+    # code           libellé            préfixe  dossier de rattachement
+    ("courrier",     "Courrier",         "CA",    "Courrier Arrivée"),
+    ("courrier_dep", "Courrier départ",  "CD",    "Courrier Départ"),
+    ("note",         "Note de service",  "NS",    "Courrier Départ"),
+    ("circulaire",   "Circulaire",       "CIRC",  "Courrier Départ"),
+    ("decision",     "Décision",         "DEC",   "Courrier Départ"),
+    ("facture",      "Facture",          "FAC",   "Pièces Comptables"),
+    ("marche",       "Marché public",     "MP",   "Marchés & Contrats"),
+    ("contrat",      "Contrat",          "CTR",  "Marchés & Contrats"),
+    ("personnel",    "Pièce du personnel", "RH",  "Ressources Humaines"),
+    ("rapport",      "Rapport",          "RAP",   "Courrier Arrivée"),
+    ("recu",         "Reçu de versement", "VR",   "Pièces Comptables"),
+]
+
 
 def ensure_root_folders(conn: sqlite3.Connection) -> None:
     ts = now_iso()
@@ -481,6 +516,113 @@ def ensure_root_folders(conn: sqlite3.Connection) -> None:
         conn.execute("INSERT OR IGNORE INTO folders(path, created_at) VALUES (?,?)",
                      (name, ts))
     conn.commit()
+
+
+def ensure_taxonomie(conn: sqlite3.Connection) -> None:
+    """Pose la taxonomie par défaut si la table est vide.
+
+    On n'écrase jamais un réglage existant : l'administration garde la main.
+    """
+    if conn.execute("SELECT 1 FROM types_document LIMIT 1").fetchone():
+        return
+    for i, (code, libelle, prefixe, _dossier) in enumerate(TYPES_DEFAUT):
+        conn.execute(
+            "INSERT INTO types_document(code, libelle, prefixe, numero, annee, actif, ordre) "
+            "VALUES (?,?,?,1,0,1,?)", (code, libelle, prefixe, i))
+    conn.commit()
+
+
+def reprendre_sequences(conn: sqlite3.Connection) -> int:
+    """Aligne les compteurs sur les références déjà attribuées.
+
+    Une base antérieure à la taxonomie peut contenir des références « à la
+    main » qui ressemblent déjà au format `PRÉFIXE/ANNÉE/NUMÉRO` (ou qui
+    citent ce numéro). Sans cette reprise, le registre redémarrerait à 1 et
+    délivrerait deux fois le même numéro — l'erreur la plus coûteuse dans un
+    bureau d'ordre, parce qu'elle est invisible.
+    """
+    corriges = 0
+    annee = int(now_iso()[:4])
+    for t in liste_types(conn):
+        prefixe = re.escape(t["prefixe"] or t["code"].upper()[:4])
+        # deux écritures coexistent dans les bureaux d'ordre :
+        #   CA/2026/0042   et   0432/2026/SGG   (numéro puis année)
+        motifs = [re.compile(rf"{prefixe}\s*/\s*{annee}\s*/\s*(\d{{1,6}})", re.I)]
+        if t["code"] == "courrier":
+            # le courrier arrivé s'écrit traditionnellement « 0432/2026/SGG » :
+            # numéro d'abord. On ne l'applique qu'à ce type — l'étendre aux
+            # autres ferait hériter une facture du numéro du courrier.
+            motifs.append(re.compile(rf"(?<!\d)(\d{{1,6}})\s*/\s*{annee}", re.I))
+        plus_grand = 0
+        for row in conn.execute("SELECT reference, title FROM records WHERE deleted=0"):
+            for texte in (row["reference"] or "", row["title"] or ""):
+                for motif in motifs:
+                    for m in motif.finditer(texte):
+                        plus_grand = max(plus_grand, int(m.group(1)))
+        if plus_grand and (t["annee"] != annee or t["numero"] <= plus_grand):
+            conn.execute("UPDATE types_document SET annee=?, numero=? WHERE code=?",
+                         (annee, plus_grand + 1, t["code"]))
+            corriges += 1
+    conn.commit()
+    return corriges
+
+
+def liste_types(conn: sqlite3.Connection, actifs_seulement: bool = False) -> list[dict]:
+    where = "WHERE actif=1" if actifs_seulement else ""
+    return [dict(r) for r in conn.execute(
+        f"SELECT code, libelle, prefixe, numero, annee, actif, ordre "
+        f"FROM types_document {where} ORDER BY ordre, libelle")]
+
+
+def dossier_par_defaut(conn: sqlite3.Connection, code: str) -> str:
+    """Dossier où ranger un type de pièce (règle d'héritage)."""
+    for c, _libelle, _prefixe, dossier in TYPES_DEFAUT:
+        if c == code:
+            return dossier
+    return "Courrier Arrivée"
+
+
+def prochaine_reference(conn: sqlite3.Connection, code: str) -> str:
+    """Prend le prochain numéro et renvoie la référence administrative.
+
+    « CA/2026/0007 » plutôt que « KELI-2026-000007 » : c'est le format qu'un
+    agent inscrit dans un registre, et celui qu'un destinataire cite au
+    téléphone. La séquence repart à 1 chaque année, comme un registre.
+
+    La prise de numéro est faite d'un seul UPDATE conditionnel : deux dépôts
+    simultanés ne peuvent pas obtenir le même numéro.
+    """
+    with _db_lock:
+        row = conn.execute("SELECT prefixe, numero, annee FROM types_document "
+                           "WHERE code=?", (code,)).fetchone()
+        if not row:
+            prefixe = code.upper()[:4]
+            row = {"prefixe": prefixe, "numero": 1, "annee": 0}
+        prefixe = row["prefixe"] or code.upper()[:4]
+        annee = int(now_iso()[:4])
+        numero = row["numero"] if row["annee"] == annee else 1
+        while True:
+            # UPDATE conditionnel : la base arbitre. S'il a été devancé par un
+            # autre dépôt, on relit et on recommence — jamais deux fois le
+            # même numéro, même sous forte concurrence.
+            cur = conn.execute(
+                "UPDATE types_document SET numero=numero+1, annee=? "
+                "WHERE code=? AND annee=? AND numero=?",
+                (annee, code, annee, numero))
+            if cur.rowcount:
+                break
+            etat = conn.execute("SELECT annee, numero FROM types_document "
+                                "WHERE code=?", (code,)).fetchone()
+            if etat is None:
+                raise ValueError(f"type inconnu : {code}")
+            if etat["annee"] != annee:
+                numero = 1
+                conn.execute("UPDATE types_document SET annee=?, numero=1 WHERE code=?",
+                             (annee, code))
+            else:
+                numero = etat["numero"]
+        conn.commit()
+        return f"{prefixe}/{annee}/{numero:04d}"
 
 
 def all_folder_paths(conn: sqlite3.Connection) -> list[str]:
@@ -948,6 +1090,11 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 with connect(self.db_path) as conn:
                     return self._json(200, auth.verify_chain(conn))
+            if path == "/api/types":
+                if self._require("rechercher") is None:
+                    return
+                with connect(self.db_path) as conn:
+                    return self._json(200, {"types": liste_types(conn)})
             if path == "/api/courriels":
                 if self._require("rechercher") is None:
                     return
@@ -1145,6 +1292,69 @@ class Handler(BaseHTTPRequestHandler):
                           f"{u['username']} ({u['role']}/{u['classification']})")
                     conn.commit()
                 return self._json(201, u)
+            if path == "/api/types":
+                user = self._require("administrer")
+                if user is None:
+                    return
+                p = self._json_body()
+                code = (p.get("code") or "").strip().lower()
+                libelle = (p.get("libelle") or "").strip()
+                if not code or not libelle:
+                    raise ValueError("code et libelle obligatoires")
+                if not re.fullmatch(r"[a-z0-9_]{2,24}", code):
+                    raise ValueError("code : 2 à 24 caractères, lettres, chiffres ou _")
+                with connect(self.db_path) as conn:
+                    if conn.execute("SELECT 1 FROM types_document WHERE code=?",
+                                    (code,)).fetchone():
+                        raise ValueError(f"le type « {code} » existe déjà")
+                    ordre = conn.execute(
+                        "SELECT COALESCE(MAX(ordre),0)+1 o FROM types_document"
+                    ).fetchone()["o"]
+                    conn.execute(
+                        "INSERT INTO types_document(code, libelle, prefixe, numero, "
+                        "annee, actif, ordre) VALUES (?,?,?,1,0,1,?)",
+                        (code, libelle, (p.get("prefixe") or code.upper()[:4]).strip(), ordre))
+                    audit(conn, None, "type_cree", user["username"],
+                          f"{code} — {libelle}")
+                    conn.commit()
+                    cree = dict(conn.execute("SELECT * FROM types_document WHERE code=?",
+                                             (code,)).fetchone())
+                return self._json(201, cree)
+            m = re.fullmatch(r"/api/types/([a-z0-9_]{2,24})", path)
+            if m:
+                user = self._require("administrer")
+                if user is None:
+                    return
+                p = self._json_body()
+                with connect(self.db_path) as conn:
+                    existe = conn.execute("SELECT 1 FROM types_document WHERE code=?",
+                                          (m.group(1),)).fetchone()
+                    if not existe:
+                        return self._err(404, "type introuvable")
+                    champs, valeurs = [], []
+                    for colonne in ("libelle", "prefixe"):
+                        if colonne in p:
+                            champs.append(f"{colonne}=?")
+                            valeurs.append((p[colonne] or "").strip())
+                    if "ordre" in p:
+                        champs.append("ordre=?")
+                        valeurs.append(int(p["ordre"]))
+                    if "actif" in p:
+                        # désactiver ne supprime rien : les documents existants
+                        # gardent leur type, il n'est simplement plus proposé.
+                        champs.append("actif=?")
+                        valeurs.append(1 if p["actif"] else 0)
+                    if not champs:
+                        raise ValueError("rien à modifier")
+                    conn.execute(f"UPDATE types_document SET {', '.join(champs)} "
+                                 f"WHERE code=?", (*valeurs, m.group(1)))
+                    audit(conn, None, "type_modifie", user["username"],
+                          f"{m.group(1)} : " + ", ".join(champs).replace("=?", ""))
+                    conn.commit()
+                    type_maj = dict(conn.execute(
+                        "SELECT * FROM types_document WHERE code=?",
+                        (m.group(1),)).fetchone())
+                return self._json(200, type_maj)
             if path == "/api/courriels":
                 user = self._require("deposer")
                 if user is None:

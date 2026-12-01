@@ -107,4 +107,5 @@ function appliquerDroits(u) {
   masquer('.tab[data-tab="depot"]', 1);      // déposer
   masquer('.tab[data-tab="parapheur"]', 2);  // viser
   masquer('.tab[data-tab="tableau"]', 1);
+  masquer('#tab-taxonomie', 3);              // administrer la taxonomie
 }
