@@ -896,6 +896,17 @@ def _corps(port, db, tmp, proc):
         check("la liste ne redonne jamais le jeton",
               all("jeton" not in str(x) for x in liste), f"{len(liste)} lien(s)")
 
+        # un GET ne doit rien créer : l'API de liste avait un bloc de création
+        # qui fabriquait un lien à chaque lecture, et sans refus pour les
+        # documents internes
+        with sqlite3.connect(db) as c:
+            avant = c.execute("SELECT COUNT(*) FROM liens").fetchone()[0]
+        for _ in range(3):
+            http(port, "/api/records/2/liens", session=SESSIONS["marie"])
+        with sqlite3.connect(db) as c:
+            apres = c.execute("SELECT COUNT(*) FROM liens").fetchone()[0]
+        check("lire la liste ne crée aucun lien", avant == apres, f"{avant} → {apres}")
+
         st, body, _, _ = http(port, f"/api/liens/{lien['id']}/revoquer", "POST",
                               json.dumps({"motif": "destinataire erroné"}).encode(),
                               {"Content-Type": "application/json"},

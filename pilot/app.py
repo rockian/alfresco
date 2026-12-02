@@ -1260,30 +1260,6 @@ class Handler(BaseHTTPRequestHandler):
                            WHERE r.deleted=0 AND r.status IN ('recu','en_traitement','vise')
                            ORDER BY r.updated_at DESC LIMIT 50""").fetchall()
                     return self._json(200, {"documents": [dict(x) for x in rows]})
-            m = re.fullmatch(r"/api/records/(\d+)/liens", path)
-            if m:
-                user = self._require("viser")
-                if user is None:
-                    return
-                p = self._json_body()
-                with connect(self.db_path) as conn:
-                    rec = get_record(conn, int(m.group(1)))
-                    public = liens.peut_etre_public(rec)
-                    if p.get("public") and not public:
-                        return self._json(403, {"erreur":
-                            "seul un document « public » peut recevoir un lien ouvert ; "
-                            f"celui-ci est « {rec.get('classification')} »"})
-                    cree = liens.creer(conn, rec["id"], user["username"],
-                                       p.get("libelle", ""),
-                                       p.get("duree"))
-                    audit(conn, rec["id"], "lien_cree", user["username"],
-                          f"{'public' if public else 'consultation'} · {cree['url'][:60]}")
-                    conn.commit()
-                return self._json(201, {
-                    "id": cree["id"], "url": cree["url"], "jeton": cree["jeton"],
-                    "expire_le": cree["expire_le"], "public": public,
-                    "a_coller": liens.texte_a_coller(rec["reference"], cree["url"]),
-                })
             m = re.fullmatch(r"/api/records/(\d+)/visas", path)
             if m:
                 with connect(self.db_path) as conn:
@@ -1571,10 +1547,16 @@ class Handler(BaseHTTPRequestHandler):
                 with connect(self.db_path) as conn:
                     rec = get_record(conn, int(m.group(1)))
                     public = liens.peut_etre_public(rec)
-                    if p.get("public") and not public:
+                    if not public:
+                        # Refus de fabriquer un lien ouvert pour un document
+                        # interne : sa page répondrait « Consultation réservée »
+                        # et son fichier 403. Renvoyer une adresse inerte
+                        # ferait croire que la pièce est publiée.
                         return self._json(403, {"erreur":
                             "seul un document « public » peut recevoir un lien ouvert ; "
-                            f"celui-ci est « {rec.get('classification')} »"})
+                            f"celui-ci est « {rec.get('classification')} ». "
+                            f"Utilisez le lien interne /document/{rec['id']}, "
+                            "qui exige une session."})
                     cree = liens.creer(conn, rec["id"], user["username"],
                                        p.get("libelle", ""), p.get("duree"))
                     audit(conn, rec["id"], "lien_cree", user["username"],
