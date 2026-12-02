@@ -116,6 +116,14 @@ def decoder_message(brut: bytes) -> dict:
         "corps": _nettoyer_corps(corps),
         "pieces": pieces,
         "a_jointes": bool(pieces),
+        # en-têtes qui décident d'un accusé : un répondeur, une liste de
+        # diffusion, un courriel en masse ne doivent pas en recevoir
+        "entetes": {
+            "auto-submitted": str(msg.get("Auto-Submitted", "") or "").strip(),
+            "precedence": str(msg.get("Precedence", "") or "").strip(),
+            "x-autoreply": str(msg.get("X-Autoreply", "") or "").strip(),
+            "x-autorespond": str(msg.get("X-Autorespond", "") or "").strip(),
+        },
     }
 
 

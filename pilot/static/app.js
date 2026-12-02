@@ -107,26 +107,39 @@ const filChaine = (chaine) => {
 /* Ce que la machine a pu lire de la pièce. Le silence serait le pire des
    états : un scan non lu n'est pas trouvable, et l'agent qui chercherait
    « Ogooué » dans un courrier scanné conclurait à tort qu'il n'existe pas.
-   La pastille ne promet que ce qui a été fait : « texte lu » pour la couche
-   native, « texte reconnu » après OCR, « à océriser » pour le reste. */
+   La pastille ne promet que ce qui a été fait. */
 const pastilleTexte = (d) => {
   const etat = d.ocr_etat, voie = d.ocr_voie;
   if (!etat) return '';
+  const p = (c, titre, mot) =>
+    `<span class="${c}"${titre ? ` title="${titre}"` : ''}>${mot}</span>`;
   if (etat === 'fait') {
-    if (voie === 'natif') return '<span class="texte-lu" title="Le texte de la pièce est cherchable">⌕ texte lu</span>';
-    if (voie === 'ocr') return '<span class="texte-lu" title="Texte reconnu par OCR">⌕ texte reconnu</span>';
-    if (voie === 'vide') return '<span class="texte-vide" title="Aucun texte exploitable">— sans texte</span>';
+    if (voie === 'natif') return p('texte-lu', 'Le texte de la pièce est cherchable', '⌕ texte lu');
+    if (voie === 'ocr') return p('texte-lu', 'Texte reconnu par OCR', '⌕ texte reconnu');
+    if (voie === 'vide') return p('texte-vide', 'Aucun texte exploitable', '— sans texte');
     return '';
   }
   if (etat === 'sans_moteur')
-    return '<span class="texte-attente" title="Scan non lu : le moteur OCR n\'est pas installé sur ce serveur">⌕ à océriser</span>';
+    return p('texte-attente', "Scan non lu : le moteur OCR n'est pas installé sur ce serveur", '⌕ à océriser');
   if (etat === 'echec')
-    return '<span class="texte-echec" title="La lecture a échoué ; elle sera retentée">⌕ lecture à repasser</span>';
-  if (etat === 'en_cours')
-    return '<span class="texte-attente">⌕ lecture en cours…</span>';
-  if (etat === 'a_traiter')
-    return '<span class="texte-attente" title="En attente du travailleur">⌕ à océriser</span>';
+    return p('texte-echec', 'La lecture a échoué ; elle sera retentée', '⌕ lecture à repasser');
+  if (etat === 'en_cours') return p('texte-attente', '', '⌕ lecture en cours…');
+  if (etat === 'a_traiter') return p('texte-attente', 'En attente du travailleur', '⌕ à océriser');
   return '';
+};
+
+/* L'accusé sur la fiche : parti (à qui, quand) ou resté (pourquoi). */
+const filAccuse = (accuses) => {
+  if (!accuses || !accuses.length) return '';
+  const libelle = { envoye: 'accusé envoyé', refuse: 'accusé non envoyé',
+                    echec: 'accusé non parti', desactive: 'accusé non envoyé',
+                    non_tente: 'accusé non tenté' };
+  return '<div class="accuses">' + accuses.map((a) =>
+    `<div class="accuse ${esc(a.etat || 'non_tente')}">` +
+    `<b>${esc(libelle[a.etat] || a.etat || '?')}</b> · ${esc(a.destinataire || 'inconnu')} · ` +
+    `${esc((a.envoye_le || a.recu_le || '').slice(0, 16).replace('T', ' '))}` +
+    (a.motif ? ` · <span class="pourquoi">${esc(a.motif)}</span>` : '') +
+    '</div>').join('') + '</div>';
 };
 
 const docCard = (d, extrait) => `
@@ -143,6 +156,7 @@ const docCard = (d, extrait) => `
       ${pastilleTexte(d)}
     </div>
     ${extrait ? `<div class="extrait">${extrait}</div>` : ''}
+    ${filAccuse(d.accuses)}
     ${actionLien(d)}
   </article>`;
 
@@ -389,6 +403,7 @@ async function loadCourrier() {
   const texte = $('#courrier-texte');
   try {
     const d = await api('/api/courriels');
+    loadAccuses();
     const b = d.boite || {};
     if (b.active) {
       boite.className = 'etat-courrier actif';
@@ -406,7 +421,9 @@ async function loadCourrier() {
         '<div class="courriel-exp">' + esc(c.expediteur || 'inconnu') + '</div>' +
         '<div class="courriel-suj">' + esc(c.sujet || '(sans objet)') + '</div>' +
         '<div class="courriel-dat">' + esc((c.recu_le || '').slice(0, 16).replace('T', ' ')) +
-          (c.ignore ? ' · écarté : ' + esc(c.motif || '') : '') + '</div>' +
+          (c.ignore ? ' · écarté : ' + esc(c.motif || '') : '') +
+          (c.accuse_etat && c.accuse_etat !== 'envoye'
+            ? ' · accusé : ' + esc(c.accuse_etat) : '') + '</div>' +
       '</div>').join('') : '<p class="hint">Aucun courriel relevé pour le moment.</p>';
   } catch (e) {
     boite.className = 'etat-courrier inactif';
@@ -415,6 +432,61 @@ async function loadCourrier() {
 }
 
 $('#courrier-refresh').addEventListener('click', loadCourrier);
+
+/* Accusés : le serveur décide. */
+async function loadAccuses() {
+  const carte = $('#accuse-card');
+  // niveau 3 = administrateur : avant d'appeler, on sait qu'on n'a pas le
+  // droit. Un 403 évité vaut mieux qu'un 403 expliqué dans une console.
+  if (!carte || (window.KELI_NIVEAU ?? 0) < 3) return;
+  try {
+    const d = await api('/api/accuses');
+    carte.hidden = false;
+    const r = d.relais || {};
+    const etat = $('#accuse-etat');
+    const texte = $('#accuse-texte');
+    if (r.actif) {
+      etat.className = 'etat-courrier actif';
+      texte.textContent = r.hote + ':' + r.port + ' · ' + r.securite +
+        (r.authentifie ? ' · authentifié' : '') + ' · depuis ' + r.expediteur;
+    } else {
+      etat.className = 'etat-courrier inactif';
+      texte.textContent = r.message || 'Relais non configuré';
+    }
+    $('#accuse-switch').checked = !!d.actif;
+    const c = d.comptes || {};
+    const noms = { envoye: 'envoyés', refuse: 'retenus', echec: 'en échec',
+                   desactive: 'coupés', non_tente: 'non tentés' };
+    $('#accuse-comptes').textContent = Object.keys(noms).filter((k) => c[k])
+      .map((k) => c[k] + ' ' + noms[k]).join(' · ') || 'Aucun courriel traité.';
+  } catch (e) {
+    // 403 : la carte reste cachée ; l'agent n'a pas à voir un réglage
+    if (!/403|refus/i.test(e.message)) {
+      carte.hidden = false;
+      $('#accuse-texte').textContent = e.message;
+    }
+  }
+}
+
+$('#accuse-refresh').addEventListener('click', loadAccuses);
+$('#accuse-switch').addEventListener('change', async (ev) => {
+  const msg = $('#accuse-msg');
+  msg.className = 'msg';
+  const actif = ev.target.checked;
+  msg.textContent = actif ? 'Activation…' : 'Coupure…';
+  try {
+    await api('/api/accuses/reglage', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actif }),
+    });
+    msg.textContent = actif ? 'Les accusés repartent.' : 'Envoi des accusés suspendu.';
+    loadAccuses();
+  } catch (e) {
+    msg.className = 'msg err';
+    msg.textContent = e.message;
+    ev.target.checked = !actif;      // l'écran ne doit pas mentir sur l'état
+  }
+});
 
 $('#eml-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();

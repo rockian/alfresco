@@ -235,6 +235,25 @@
       <p class="msg" id="eml-msg" role="status"></p>
     </div>
 
+    <div class="card" id="accuse-card" hidden>
+      <h2>Accusés de réception</h2>
+      <p class="hint">
+        L'accusé part dès qu'une pièce est enregistrée. Un répondeur, une liste
+        de diffusion, une adresse <code>no-reply@</code> n'en reçoivent jamais :
+        c'est ainsi qu'on évite les boucles qui finissent en liste noire.
+      </p>
+      <div id="accuse-etat" class="etat-courrier"><span class="pastille"></span>
+        <span id="accuse-texte">État inconnu…</span></div>
+      <div class="actions" style="margin-top:12px">
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px">
+          <input type="checkbox" id="accuse-switch"> Envoyer les accusés
+        </label>
+        <button id="accuse-refresh" type="button">Actualiser</button>
+      </div>
+      <div id="accuse-comptes" class="hint" style="margin-top:8px"></div>
+      <p class="msg" id="accuse-msg" role="status"></p>
+    </div>
+
     <div class="card">
       <h2>Derniers courriels reçus</h2>
       <div id="courrier-liste"><p class="hint">Chargement…</p></div>

@@ -484,6 +484,8 @@ Référence : KELI-2026-000007
 C'est le bordereau du bureau d'ordre, et cela supprime les appels « avez-vous bien reçu
 mon dossier ? ». L'accusé est en texte brut, sans HTML, sans pixel de suivi.
 
+**Il part pour de vrai.** Voir « L'accusé part : le relais, et les garde-fous » plus bas.
+
 ### Sans serveur IMAP : l'import `.eml`
 
 L'onglet **Boîte aux lettres** accepte un message exporté depuis n'importe quel logiciel
@@ -505,9 +507,9 @@ jamais. C'est un choix de prudence (ne pas ressaisir tout un historique de boît
 faut le dire : la règle d'organisation devient « on n'ouvre pas la boîte partagée », ou
 bien on relève tout l'historique une fois à l'installation.
 
-**Il n'envoie pas les accusés tout seul.** Le message d'accusé est composé et vérifié, mais
-l'envoi SMTP n'est pas branché : il faut un relais, et un relais mal configuré finit en
-courrier indésirable. C'est une ligne à ajouter, pas une architecture.
+**Il n'ouvre pas de session SMTP dans le fil de la relève.** L'accusé part après la remise,
+mais un relais lent ne retarde pas l'entrée de la pièce : le document est enregistré d'abord,
+l'accusé ensuite. Un incident de messagerie ne perd donc jamais un dossier.
 
 **Il ne lit pas le corps HTML comme un navigateur.** On en extrait le texte indexable,
 rien de plus. Pas de rendu, donc pas de risque.
@@ -715,6 +717,67 @@ prise de risque, pas un service.
 qui compte, pas l'adresse. La révocation manuelle est le seul retrait, et
 c'est suffisant puisque chaque consultation est consignée dans l'audit.
 
+## L'accusé part : le relais, et les garde-fous
+
+**Le problème.** Un accusé de réception qui ne part pas est pire que pas d'accusé du tout :
+l'expéditeur croit son dossier en circuit, ne relance pas, et s'étonne trois semaines plus
+tard qu'il soit resté dans une file. Le prototype composait le message et ne l'envoyait pas.
+`pilot/smtp_out.py` ferme la boucle, `pilot/test_smtp.py` le prouve contre un relais simulé.
+
+### Ce qui part, et quand
+
+| Situation | Accusé |
+|---|---|
+| pièce reçue et enregistrée | **part** avec les références, dans la minute |
+| message reçu **sans pièce** | **part** aussi : « rien à enregistrer », sans inventer de référence |
+| message rejoué (même Message-ID) | **ne repart pas** — un message, un accusé |
+| expéditeur `no-reply@`, `postmaster@`, `bounce` | **retenu**, motif consigné |
+| message marqué `Auto-Submitted` / `Precedence: bulk` | **retenu** (c'est un répondeur ou une liste) |
+| interrupteur d'administration coupé | **retenu**, motif consigné |
+| relais injoignable, mot de passe refusé | **échec**, motif consigné, visible sur la fiche |
+
+### Les garde-fous, et pourquoi ils ne sont pas optionnels
+
+Un répondeur d'absence répond à l'accusé ; l'accusé répond au répondeur. La boucle tourne
+jusqu'à ce que le domaine soit en liste noire — et c'est l'administration entière qui perd
+sa messagerie, pas seulement la GED. Trois règles l'évitent :
+
+1. **On ne répond pas à une machine.** `no-reply@`, `postmaster@`, `mailer-daemon@`,
+   `bounce*@`, les domaines de liste : refus, motif consigné.
+2. **On respecte les en-têtes de robot.** `Auto-Submitted` (RFC 3834), `Precedence: bulk`,
+   `X-Autoreply` : un message qui se déclare automatique ne reçoit rien.
+3. **On ne s'écrit pas à soi-même**, et on déclare nos propres accusés
+   `Auto-Submitted: auto-replied` — sinon un autre serveur nous répondrait.
+
+### Le réglage : sans redémarrage
+
+```
+KELI_SMTP_HOTE=smtp.exemple.ga     # ou, mieux, l'écran d'administration
+KELI_SMTP_PORT=587
+KELI_SMTP_SECURITE=starttls        # ou tls (465), auto
+KELI_SMTP_UTILISATEUR=...
+KELI_SMTP_MOTDEPASSE=...
+KELI_SMTP_EXPEDITEUR=contrats@ged.entreprise.ga
+```
+
+Le relais se règle aussi **depuis l'onglet Boîte aux lettres**, réservé à l'administration :
+il est enregistré en base et s'applique à l'accusé suivant, sans redémarrer le service. Un
+mot de passe laissé vide dans le formulaire ne l'efface pas.
+
+### La sécurité n'est pas négociable
+
+`starttls` est demandé dès que le serveur l'annonce ; s'il ne le fait pas, **l'envoi échoue**
+plutôt que de continuer en clair. Un port 465 bascule en TLS direct. Un certificat refusé
+est un échec, pas un avertissement. `KELI_SMTP_SECURITE=clair` existe pour un relais de test
+sur la boucle locale, et pour lui seul.
+
+### Ce que l'écran dit à l'agent
+
+Chaque fiche porte la trace : « accusé envoyé · direction@ogooue.ga · 2 déc. 14:27 », ou
+« accusé non parti » avec le motif. L'agent qui reçoit l'appel « je n'ai rien reçu » répond
+sans ouvrir un journal. Et il ne renvoie pas le message « pour être sûr » — ce qui créerait
+le doublon que l'idempotence évite.
+
 ## Choix de conception, assumés
 
 - **Un seul processus.** Pas de Tomcat, pas de Solr, pas d'ActiveMQ. C'est ce qui rend
@@ -735,9 +798,10 @@ c'est suffisant puisque chaque consultation est consignée dans l'audit.
 ## Ce que le pilote ne fait pas
 
 Gestion de versions fine, coffre de signatures qualifiées, OCR de **documents manuscrits**
-(Tesseract ne sait pas lire une écriture), records management
-certifié DoD 5015.2, fédération avec des systèmes tiers. Côté courrier : envoi SMTP des
-accusés, relève des messages déjà lus, rendu HTML. Voir la section 5.3 du document principal
+(Tesseract ne sait pas lire une écriture), records management certifié DoD 5015.2,
+fédération avec des systèmes tiers. Côté courrier : **file de reprise persistante** (un
+accusé en échec est consigné, pas remis en file tout seul), signature DKIM (elle relève du
+relais), relève des messages déjà lus, rendu HTML. Voir la section 5.3 du document principal
 pour la liste complète et les raisons.
 
 ## Passer en production
@@ -752,7 +816,8 @@ Quatre choses manquent avant un déploiement réel :
    protège contre l'accident et la fraude banale, pas contre un administrateur déterminé.
 3. **Chiffrement au repos** — SQLCipher ou chiffrement du volume, selon la sensibilité.
 4. **Travailleur OCR** — processus séparé, planifié la nuit, avec file d'attente persistante.
-5. **Relais SMTP** pour les accusés de réception, avec enregistrements SPF/DKIM — sans quoi
-   les accusés finissent en indésirables et l'expéditeur croit son dossier perdu.
+5. **Relais SMTP** pour les accusés : il se règle dans l'écran, mais il faut les
+   enregistrements **SPF et DKIM** du domaine — sans quoi les accusés finissent en
+   indésirables et l'expéditeur croit son dossier perdu.
 
 Aucune de ces briques ne remet en cause l'architecture à un seul processus.

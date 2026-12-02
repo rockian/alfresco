@@ -249,7 +249,7 @@ personnalisation promise, c'est la zone 3.
 
 ### 5.2 Ce que le prototype démontre (mesuré, pas promis)
 
-Résultats de `python3 pilot/test_pilot.py` — **215 vérifications, 215 réussies** — et de
+Résultats de `python3 pilot/test_pilot.py` — **238 vérifications, 238 réussies** — et de
 `python3 pilot/test_imap.py` — **21 vérifications** :
 
 | Propriété | Mesure |
@@ -260,6 +260,8 @@ Résultats de `python3 pilot/test_pilot.py` — **215 vérifications, 215 réuss
 | Recherche plein texte, médiane (300 documents) | **1,9 ms** |
 | Recherche plein texte, p95 | **3,7 ms** |
 | Lecture de la couche texte d'un PDF de 40 pages | **17 ms** (83 589 caractères) |
+| Envoi d'un accusé de réception (relais local) | **25 ms** (médiane sur 5) |
+| Poids de l'interface **compressé** (liaison 3G) | **18,2 Ko** (68 % de moins que le brut) |
 | Interface complète (HTML + CSS + JS + connexion) | **30,8 Ko** |
 | Synchronisation initiale (5 documents) | 2,8 Ko |
 | Synchronisation suivante (rien de neuf) | **0,1 Ko** |
@@ -279,6 +281,10 @@ Fonctions couvertes par le prototype :
 - **taxonomie réglée par l'administration**, en français : *Courrier Arrivée*, *Courrier
   Départ*, *Pièces Comptables*, *Marchés & Contrats*, *Ressources Humaines*, avec création,
   renommage et désactivation des types sans toucher au code ;
+- **accusé de réception envoyé** à l'expéditeur, avec la référence, en texte brut — et les
+  garde-fous qui empêchent la boucle avec un répondeur (RFC 3834, adresses de service,
+  interrupteur d'administration, un seul accusé par message). La trace est sur la fiche :
+  « accusé envoyé » ou « accusé non parti », avec le motif ;
 - **indexation automatique** du texte extrait des pièces jointes, y compris la **couche
   texte des PDF** (lecture maison, sans dépendance : 40 pages en 17 ms) — un PDF déposé
   est cherchable dès le dépôt, par son contenu et par ses montants ;
@@ -330,8 +336,10 @@ La crédibilité d'un cahier des charges tient à ce qu'il exclut :
 - pas de **records management certifié** type DoD 5015.2 (le module AGS d'Alfresco reste
   supérieur — s'il est réellement exigé, il faut l'acheter) ;
 - pas de **fédération** avec les systèmes existants en un clic ;
-- pas d'**envoi SMTP** des accusés de réception (le message est composé, le relais reste à
-  brancher) ;
+- **pas de file de reprise persistante** pour les accusés : un envoi en échec est consigné
+  avec son motif, visible sur la fiche, mais il faut le geste d'un agent pour le renvoyer ;
+- pas de **signature DKIM** : elle relève du relais, et sans les enregistrements SPF/DKIM
+  du domaine, les accusés finissent en indésirables ;
 - pas de **relève des messages déjà lus** : un courriel ouvert dans le logiciel de
   messagerie avant la relève sort du périmètre. La règle d'organisation doit le dire.
 

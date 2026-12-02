@@ -36,6 +36,11 @@ ROUTES = [
     ("POST", "/api/records/1/visas"), ("POST", "/api/records/1/transitions"),
     ("POST", "/api/users"), ("POST", "/api/courriels"),
     ("POST", "/api/types"), ("POST", "/api/types/courrier"),
+    # OCR (travailleur) et accusés (relais, interrupteur) : réglages
+    # d'exploitation, réservés à l'administration
+    ("GET", "/api/ocr"), ("POST", "/api/ocr/passer"),
+    ("GET", "/api/accuses"), ("POST", "/api/accuses/reglage"),
+    ("POST", "/api/accuses/relais"),
     ("DELETE", "/api/records/1"),
     ("PROPFIND", "/dav/"), ("PUT", "/dav/Courrier%20Arriv%C3%A9e/x.txt"),
     ("MKCOL", "/dav/Courrier%20Arriv%C3%A9e/nouveau"),

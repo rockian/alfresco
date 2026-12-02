@@ -39,6 +39,12 @@ _spec3 = importlib.util.spec_from_file_location("keli_qr",
 keli_qr = importlib.util.module_from_spec(_spec3)
 _spec3.loader.exec_module(keli_qr)
 
+_spec_smtp = importlib.util.spec_from_file_location(
+    "keli_test_smtp", os.path.join(APP_DIR, "test_smtp.py"))
+_keli_test_smtp = importlib.util.module_from_spec(_spec_smtp)
+_spec_smtp.loader.exec_module(_keli_test_smtp)
+_FauxRelaisSMTP = _keli_test_smtp.FauxRelais
+
 _spec4 = importlib.util.spec_from_file_location("keli_qrdecode",
                                                os.path.join(APP_DIR, "qrdecode.py"))
 keli_qrdecode = importlib.util.module_from_spec(_spec4)
@@ -1207,6 +1213,139 @@ def _corps(port, db, tmp, proc):
               b"<script>" not in page and b"<img src=x" not in page
               and b"&lt;script&gt;" in page, f"HTTP {st}")
 
+        print("\n=== L'ACCUSÉ DE RÉCEPTION, ENVOYÉ POUR DE VRAI ===")
+        # Le banc tourne sans relais (comme une administration qui n'en a pas
+        # encore) : l'absence doit être dite, jamais maquillée en succès.
+        st, body, _, _ = http(port, "/api/records", "POST",
+                              json.dumps({"title": "Sans relais"}).encode(),
+                              {"Content-Type": "application/json"},
+                              session=SESSIONS["marie"])
+        # 1. sans relais configuré
+        eml_sans = _fabriquer("contrats@ged.entreprise.ga", "Sans relais",
+                              [("piece.pdf", b"%PDF-1.4 x")], "<m-sans-relais@ogooue.ga>")
+        st, body, _, _ = http(port, "/api/courriels", "POST", eml_sans,
+                              {"Content-Type": "message/rfc822"}, session=SESSIONS["aline"])
+        d = json.loads(body)
+        acc = d.get("accuse") or {}
+        check("sans relais, l'absence d'accusé est dite (pas un faux succès)",
+              acc.get("etat") == "echec" and "configur" in (acc.get("motif") or "").lower(),
+              f"{acc.get('etat')} {acc.get('motif')}")
+        doc_sans = d["documents"][0]["id"]
+
+        # 2. avec un relais : l'accusé part
+        relais = _FauxRelaisSMTP()
+        relais.start()
+        # on règle le relais par l'API, comme le ferait un administrateur :
+        # c'est le chemin réel, et il n'exige aucun redémarrage
+        st, body, _, _ = http(port, "/api/accuses/relais", "POST",
+                              json.dumps({"hote": "127.0.0.1", "port": relais.port,
+                                          "securite": "clair",
+                                          "expediteur": "contrats@ged.entreprise.ga"}).encode(),
+                              {"Content-Type": "application/json"},
+                              session=SESSIONS["admin"])
+        check("l'administration peut régler le relais sans redémarrer",
+              st == 200 and json.loads(body)["relais"].get("hote") == "127.0.0.1",
+              f"HTTP {st}")
+        try:
+            eml_ok = _fabriquer("contrats@ged.entreprise.ga", "Dossier 2027",
+                                [("dossier.pdf", b"%PDF-1.4 dossier")],
+                                "<m-accuse@ogooue.ga>")
+            st, body, _, _ = http(port, "/api/courriels", "POST", eml_ok,
+                                  {"Content-Type": "message/rfc822"},
+                                  session=SESSIONS["aline"])
+            d = json.loads(body)
+            acc = d.get("accuse") or {}
+            check("avec un relais, l'accusé part", acc.get("etat") == "envoye",
+                  f"{acc.get('etat')} {acc.get('motif')}")
+            check("l'accusé cite la référence du document",
+                  relais.message and
+                  d["documents"][0]["reference"].encode() in relais.message,
+                  d["documents"][0]["reference"])
+            check("l'accusé est en texte brut, sans pixel de suivi",
+                  b"text/html" not in (relais.message or b"").lower())
+            check("le message porte Auto-Submitted (pas de rebond en boucle)",
+                  b"Auto-Submitted: auto-replied" in (relais.message or b""))
+
+            # 3. la fiche porte la trace, avec destinataire et date
+            doc_ok = d["documents"][0]["id"]
+            st, body, _, _ = http(port, f"/api/records/{doc_ok}", session=SESSIONS["marie"])
+            fiche = json.loads(body)
+            accuses = fiche.get("accuses") or []
+            check("la fiche affiche l'accusé envoyé",
+                  accuses and accuses[0]["etat"] == "envoye" and
+                  accuses[0]["destinataire"] == "direction@ogooue.ga" and
+                  accuses[0].get("envoye_le"), str(accuses[:1]))
+
+            # 4. un robot n'en reçoit pas
+            eml_robot = _fabriquer("contrats@ged.entreprise.ga", "Robot",
+                                   [("r.pdf", b"%PDF-1.4 r")], "<m-robot@ogooue.ga>")
+            eml_robot = eml_robot.replace(b"direction@ogooue.ga",
+                                          b"no-reply@ogooue.ga")
+            st, body, _, _ = http(port, "/api/courriels", "POST", eml_robot,
+                                  {"Content-Type": "message/rfc822"},
+                                  session=SESSIONS["aline"])
+            acc = json.loads(body).get("accuse") or {}
+            check("un robot ne reçoit pas d'accusé (pas de boucle)",
+                  acc.get("etat") == "refuse" and
+                  "service" in (acc.get("motif") or "").lower(),
+                  f"{acc.get('etat')} {acc.get('motif')}")
+
+            # 5. le même message rejoué ne produit pas de second accusé
+            avant = relais.ordres.count("DATA")
+            st, body, _, _ = http(port, "/api/courriels", "POST", eml_ok,
+                                  {"Content-Type": "message/rfc822"},
+                                  session=SESSIONS["aline"])
+            apres = relais.ordres.count("DATA") if hasattr(relais, "ordres") else avant
+            check("un message rejoué n'envoie pas de second accusé",
+                  apres == avant, f"{avant} → {apres}")
+
+            # 6. l'interrupteur coupe, et le dit
+            st, body, _, _ = http(port, "/api/accuses/reglage", "POST",
+                                  json.dumps({"actif": False}).encode(),
+                                  {"Content-Type": "application/json"},
+                                  session=SESSIONS["admin"])
+            check("l'administration peut couper l'envoi", st == 200, f"HTTP {st}")
+            eml_coupe = _fabriquer("contrats@ged.entreprise.ga", "Coupé",
+                                   [("c.pdf", b"%PDF-1.4 c")], "<m-coupe@ogooue.ga>")
+            st, body, _, _ = http(port, "/api/courriels", "POST", eml_coupe,
+                                  {"Content-Type": "message/rfc822"},
+                                  session=SESSIONS["aline"])
+            acc = json.loads(body).get("accuse") or {}
+            check("coupé, l'accusé n'est pas envoyé et le motif le dit",
+                  acc.get("etat") == "desactive", f"{acc.get('etat')}")
+            http(port, "/api/accuses/reglage", "POST",
+                 json.dumps({"actif": True}).encode(),
+                 {"Content-Type": "application/json"}, session=SESSIONS["admin"])
+
+            # 7. les droits
+            st, _, _, _ = http(port, "/api/accuses", session="")
+            check("l'état des accusés est fermé aux anonymes", st == 401, f"HTTP {st}")
+            st, _, _, _ = http(port, "/api/accuses", session=SESSIONS["marie"])
+            check("l'état des accusés est fermé aux non-administrateurs",
+                  st == 403, f"HTTP {st}")
+            st, body, _, _ = http(port, "/api/accuses", session=SESSIONS["admin"])
+            etat_acc = json.loads(body)
+            check("l'administration voit le relais et les compteurs",
+                  st == 200 and etat_acc["relais"].get("hote") == "127.0.0.1" and
+                  "comptes" in etat_acc, str(etat_acc.get("comptes")))
+        finally:
+            relais.stop()
+            # on remet le relais à zéro pour la suite du banc : les contrôles
+            # suivants ne doivent pas dépendre d'un relais qui n'existe plus
+            http(port, "/api/accuses/relais", "POST",
+                 json.dumps({"hote": ""}).encode(),
+                 {"Content-Type": "application/json"}, session=SESSIONS["admin"])
+
+        # 8. un échec d'envoi reste visible sur la fiche, avec son motif :
+        #    c'est ce qui distingue « parti » de « resté », et évite que
+        #    l'agent renvoie le message « pour être sûr »
+        st, body, _, _ = http(port, f"/api/records/{doc_sans}", session=SESSIONS["marie"])
+        trace = json.loads(body).get("accuses") or []
+        check("un accusé non parti reste visible sur la fiche, motivé",
+              trace and trace[0]["etat"] == "echec" and
+              "configur" in (trace[0]["motif"] or "").lower(),
+              str(trace[:1])[:100])
+
         print("\n=== LE TEXTE DES PIÈCES, LU SANS ATTENDRE ===")
         # Un PDF sorti d'un traitement de texte contient son texte : il doit
         # entrer dans la recherche dès le dépôt, sans OCR, sans attente.
@@ -1340,8 +1479,31 @@ def _corps(port, db, tmp, proc):
                   "/static/auth.css", "/static/auth.js"]:
             st, body, _, cookie = http(port, p)
             total += len(body)
+        # 60 Ko reste le plafond du code livré, pour que la dette ne
+        # s'accumule pas sans qu'on la voie.
         check("interface complète (connexion comprise) < 60 Ko",
               total < 60_000, f"{total/1024:.1f} Ko")
+        # Sur une liaison 3G, c'est le poids COMPRESSÉ qui compte. Le banc le
+        # mesure aussi, sinon on se féliciterait d'un chiffre que personne
+        # ne télécharge.
+        total_gz = 0
+
+        def _poids_gz(chemin):
+            req = urllib.request.Request(f"http://127.0.0.1:{port}{chemin}",
+                                         headers={"Accept-Encoding": "gzip"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return len(r.read()), r.headers.get("Content-Encoding")
+
+        for p in ["/", "/static/app.css", "/static/app.js",
+                  "/static/auth.css", "/static/auth.js"]:
+            n, enc = _poids_gz(p)
+            total_gz += n
+            check(f"{p} est compressé", enc == "gzip", f"{enc} {n} o")
+        # C'est CE chiffre que vit un agent sur une liaison 3G : le serveur
+        # compresse, donc c'est ce qui passe sur le réseau.
+        check("interface compressée < 20 Ko (liaison 3G)",
+              total_gz < 20_000, f"{total_gz/1024:.1f} Ko "
+              f"({100*(1-total_gz/total):.0f} % de moins)")
 
         print("\n=== AUCUNE SORTIE RÉSEAU / TÉLÉMÉTRIE ===")
         with open(APP, encoding="utf-8") as fh:

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import hashlib
 import json
 import os
@@ -39,6 +40,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import ocr
 import parapheur
+import smtp_out
 import webdav
 import qrdecode
 import auth
@@ -140,8 +142,24 @@ CREATE TABLE IF NOT EXISTS courriels (
     sujet       TEXT,
     documents   TEXT NOT NULL DEFAULT '[]',   -- identifiants créés
     ignore      INTEGER NOT NULL DEFAULT 0,
-    motif       TEXT
+    motif       TEXT,
+    -- accusé : « envoye », « refuse » (garde-fou), « echec » (relais),
+    -- « desactive » (interrupteur). NULL = pas encore tenté.
+    accuse_etat     TEXT,
+    accuse_le       TEXT,
+    accuse_motif    TEXT
 );
+
+-- Un courriel peut produire plusieurs documents (une pièce = un dossier), et
+-- un accusé les cite tous. La table de liaison dit lequel, sans chercher dans
+-- du texte — une référence « 0001 » ne doit pas matcher « 00010 ».
+CREATE TABLE IF NOT EXISTS courriel_documents (
+    message_id  TEXT NOT NULL,
+    record_id   INTEGER NOT NULL,
+    reference   TEXT,
+    PRIMARY KEY (message_id, record_id)
+);
+CREATE INDEX IF NOT EXISTS idx_courriel_docs_record ON courriel_documents(record_id);
 
 -- Liens permanents : le jeton n'est stocké que haché. Un lien déjà distribué
 -- reste valide après sauvegarde/restauration, mais un vol de la base ne
@@ -270,6 +288,34 @@ def init_db(db_path: str) -> None:
         ensure_root_folders(conn)
         ensure_taxonomie(conn)
         reprendre_sequences(conn)
+        # migration : trace de l'accusé de réception sur chaque courriel
+        ccols = {r["name"] for r in conn.execute("PRAGMA table_info(courriels)")}
+        if "accuse_etat" not in ccols:
+            conn.execute("ALTER TABLE courriels ADD COLUMN accuse_etat TEXT")
+            conn.execute("ALTER TABLE courriels ADD COLUMN accuse_le TEXT")
+            conn.execute("ALTER TABLE courriels ADD COLUMN accuse_motif TEXT")
+            conn.commit()
+            print("[keli] migration : trace des accusés de réception ajoutée")
+        # migration : rattraper la liaison courriel ↔ documents sur les bases
+        # existantes, à partir du JSON déjà stocké (idempotent)
+        deja = conn.execute("SELECT COUNT(*) n FROM courriel_documents").fetchone()["n"]
+        if deja == 0:
+            remplis = 0
+            for r in conn.execute("SELECT message_id, documents FROM courriels "
+                                  "WHERE documents != '[]'").fetchall():
+                try:
+                    docs = json.loads(r["documents"] or "[]")
+                except (ValueError, TypeError):
+                    continue
+                for d in docs:
+                    if d.get("id"):
+                        conn.execute("INSERT OR IGNORE INTO courriel_documents"
+                                     "(message_id, record_id, reference) VALUES (?,?,?)",
+                                     (r["message_id"], d["id"], d.get("reference")))
+                        remplis += 1
+            if remplis:
+                conn.commit()
+                print(f"[keli] migration : {remplis} lien(s) courriel-document rattaché(s)")
         # migration : suivi du texte extrait (travailleur OCR)
         rcols = {r["name"] for r in conn.execute("PRAGMA table_info(records)")}
         if "ocr_etat" not in rcols:
@@ -867,9 +913,16 @@ def deposer_courriel(conn: sqlite3.Connection, message: dict,
                         (message.get("expediteur") or "")).encode()).hexdigest()
     deja = courriel_deja_vu(conn, identifiant)
     if deja:
+        # Rejouer un import ne renvoie pas d'accusé : il a déjà été envoyé
+        # (ou refusé) la première fois. Mais l'agent doit le savoir — sinon
+        # il renverra le message « pour être sûr », et créera la boucle que
+        # les garde-fous évitent.
         return {"documents": json.loads(deja["documents"] or "[]"),
                 "ignore": bool(deja["ignore"]), "motif": deja["motif"],
-                "deja_vu": True}
+                "deja_vu": True,
+                "accuse": {"etat": deja["accuse_etat"] or "non_tente",
+                           "motif": deja["accuse_motif"] or "",
+                           "deja": True}}
 
     # le classement hérite de l'adresse réellement destinataire : c'est la
     # « métadonnée portée par le dossier », sans rien demander à l'agent
@@ -889,7 +942,12 @@ def deposer_courriel(conn: sqlite3.Connection, message: dict,
         audit(conn, None, "courriel_ignore", "boite-arrivee",
               f"{expediteur} — {sujet[:80]} : {motif[:120]}")
         conn.commit()
-        return {"documents": [], "ignore": True, "motif": motif, "deja_vu": False}
+        # « reçu, sans suite » se dit aussi : l'expéditeur doit savoir que
+        # son message est arrivé et qu'il n'y avait rien à enregistrer.
+        # Aucune référence à donner, mais l'information évite un appel.
+        accuse = envoyer_accuse(conn, message, identifiant, [])
+        return {"documents": [], "ignore": True, "motif": motif,
+                "deja_vu": False, "accuse": accuse}
 
     crees = []
     for piece in retenues:
@@ -915,6 +973,9 @@ def deposer_courriel(conn: sqlite3.Connection, message: dict,
               f"de {expediteur} — pièce {piece['filename']}")
         crees.append({"id": record["id"], "reference": record["reference"],
                       "filename": piece["filename"]})
+        conn.execute("INSERT OR IGNORE INTO courriel_documents(message_id, record_id, "
+                     "reference) VALUES (?,?,?)",
+                     (identifiant, record["id"], record["reference"]))
         conn.commit()
 
     if refus:
@@ -927,8 +988,139 @@ def deposer_courriel(conn: sqlite3.Connection, message: dict,
         (identifiant, now_iso(), expediteur, sujet,
          json.dumps(crees, ensure_ascii=False), 0, " ; ".join(refus) or None))
     conn.commit()
+
+    # L'accusé part une fois la pièce en sûreté : si le relais tombe, le
+    # document est déjà dans le circuit. L'ordre inverse perdrait le dossier
+    # pour un incident de messagerie.
+    accuse = envoyer_accuse(conn, message, identifiant,
+                            [d["reference"] for d in crees if d.get("reference")])
     return {"documents": crees, "ignore": False, "motif": " ; ".join(refus),
-            "deja_vu": False}
+            "deja_vu": False, "accuse": accuse}
+
+
+# ─────────────────────────────────────────── accusé de réception
+
+# L'interrupteur d'administration. Rangé dans `secrets` : un réglage de
+# service, pas une donnée métier, et il survit à la sauvegarde.
+ACCUSE_REGLAGE = "accuse_reception"
+
+
+def accuse_actif(conn: sqlite3.Connection) -> bool:
+    """L'interrupteur, actif par défaut. `0`/`non`/`off` le coupent."""
+    try:
+        ligne = conn.execute("SELECT valeur FROM secrets WHERE nom=?",
+                             (ACCUSE_REGLAGE,)).fetchone()
+    except sqlite3.Error:
+        return True
+    if ligne is None:
+        return True                      # défaut : activé
+    return str(ligne["valeur"]).strip().lower() not in ("0", "non", "off", "false", "")
+
+
+def regler_accuse(conn: sqlite3.Connection, actif: bool) -> None:
+    conn.execute("INSERT INTO secrets(nom, valeur) VALUES (?,?) "
+                 "ON CONFLICT(nom) DO UPDATE SET valeur=excluded.valeur",
+                 (ACCUSE_REGLAGE, "1" if actif else "0"))
+    conn.commit()
+
+
+def _noter_accuse(conn: sqlite3.Connection, identifiant: str, etat: str,
+                  motif: str) -> None:
+    conn.execute("UPDATE courriels SET accuse_etat=?, accuse_le=?, accuse_motif=? "
+                 "WHERE message_id=?", (etat, now_iso(), motif[:300], identifiant))
+    conn.commit()
+
+
+def envoyer_accuse(conn: sqlite3.Connection, message: dict, identifiant: str,
+                   references: list[str], cfg: dict | None = None) -> dict:
+    """Décide, envoie, consigne. Renvoie {etat, destinataire, motif}.
+
+    Cet envoi n'est jamais bloquant pour le dépôt : un relais lent ne doit
+    pas retarder l'entrée d'un document dans le circuit. On envoie après la
+    remise, et un échec se répare — la pièce, elle, est déjà enregistrée.
+    """
+    # la base d'abord : un relais réglé depuis l'écran s'applique aussitôt
+    cfg = cfg if cfg is not None else smtp_out.config(conn)
+    expediteur = message.get("expediteur") or ""
+    dest = message.get("expediteur") or ""
+
+    # 1) l'administration a-t-elle coupé l'envoi ?
+    if not accuse_actif(conn):
+        _noter_accuse(conn, identifiant, "desactive", "interrupteur d'administration")
+        audit(conn, None, "accuse_desactive", "boite-arrivee",
+              f"{dest} — envoi des accusés désactivé")
+        return {"etat": "desactive", "destinataire": dest,
+                "motif": "envoi des accusés désactivé"}
+
+    # 2) un robot ne reçoit rien (RFC 3834, et le bon sens)
+    refus_entete = smtp_out.empeche_par_entete(message)
+    if refus_entete:
+        _noter_accuse(conn, identifiant, "refuse", refus_entete)
+        audit(conn, None, "accuse_refuse", "boite-arrivee", f"{dest} — {refus_entete}")
+        return {"etat": "refuse", "destinataire": dest, "motif": refus_entete}
+
+    # 3) l'adresse est-elle celle d'un humain ?
+    ok, motif = smtp_out.destinataire_acceptable(dest, cfg.get("expediteur", ""))
+    if not ok:
+        _noter_accuse(conn, identifiant, "refuse", motif)
+        audit(conn, None, "accuse_refuse", "boite-arrivee", f"{dest} — {motif}")
+        return {"etat": "refuse", "destinataire": dest, "motif": motif}
+
+    # 4) déjà envoyé ? L'idempotence est en base, pas dans l'appelant.
+    deja = conn.execute(
+        "SELECT accuse_etat FROM courriels WHERE message_id=?", (identifiant,)).fetchone()
+    if deja is not None and deja["accuse_etat"] == "envoye":
+        return {"etat": "deja", "destinataire": dest,
+                "motif": "accusé déjà envoyé pour ce message"}
+
+    # 5) pas de relais configuré : on le dit, on ne fait pas semblant
+    if not cfg.get("configure"):
+        _noter_accuse(conn, identifiant, "echec",
+                      cfg.get("message") or "relais non configuré")
+        audit(conn, None, "accuse_non_envoye", "boite-arrivee",
+              f"{dest} — {cfg.get('message') or 'relais non configuré'}")
+        return {"etat": "echec", "destinataire": dest,
+                "motif": cfg.get("message") or "relais non configuré"}
+
+    # 6) envoi
+    sujet = message.get("sujet") or mailbox.objet_document(message)
+    try:
+        courriel = smtp_out.composer(cfg, dest, sujet, references,
+                                     message_id_origine=message.get("message_id") or "")
+        resultat = smtp_out.envoyer(cfg, courriel, dest)
+    except Exception as exc:          # une composition cassée ne bloque rien
+        _noter_accuse(conn, identifiant, "echec", f"composition : {exc}"[:200])
+        audit(conn, None, "accuse_non_envoye", "boite-arrivee",
+              f"{dest} — composition : {exc}"[:200])
+        return {"etat": "echec", "destinataire": dest, "motif": str(exc)[:200]}
+
+    if resultat.ok:
+        _noter_accuse(conn, identifiant, "envoye", "")
+        audit(conn, None, "accuse_envoye", "boite-arrivee",
+              f"{dest} — {', '.join(references)}")
+        return {"etat": "envoye", "destinataire": dest, "motif": "",
+                "duree_ms": resultat.duree_ms}
+
+    motif_echec = f"{resultat.motif}" + (f" — {resultat.detail}" if resultat.detail else "")
+    _noter_accuse(conn, identifiant, "echec", motif_echec)
+    audit(conn, None, "accuse_non_envoye", "boite-arrivee",
+          f"{dest} — {motif_echec}"[:240])
+    return {"etat": "echec", "destinataire": dest, "motif": motif_echec}
+
+
+def accuses_du_document(conn: sqlite3.Connection, record_id: int) -> list[dict]:
+    """Les accusés envoyés à propos de cette pièce, pour la fiche.
+
+    Le lien passe par la référence : c'est elle que l'accusé cite, et elle
+    survit à la suppression du courriel d'origine.
+    """
+    return [dict(r) for r in conn.execute(
+        """SELECT c.expediteur AS destinataire, c.sujet, c.recu_le,
+                  coalesce(c.accuse_etat, 'non_tente') AS etat,
+                  c.accuse_le AS envoye_le, c.accuse_motif AS motif
+           FROM courriel_documents d JOIN courriels c ON c.message_id = d.message_id
+           WHERE d.record_id = ? ORDER BY c.recu_le DESC LIMIT 20""",
+        (record_id,))]
 
 
 def folder_of(record: dict) -> str:
@@ -1266,14 +1458,26 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 with connect(self.db_path) as conn:
                     recents = [dict(r) for r in conn.execute(
-                        "SELECT recu_le, expediteur, sujet, ignore, motif "
-                        "FROM courriels ORDER BY recu_le DESC LIMIT 20")]
+                        "SELECT recu_le, expediteur, sujet, ignore, motif, "
+                        "accuse_etat, accuse_le FROM courriels "
+                        "ORDER BY recu_le DESC LIMIT 20")]
                     total = conn.execute("SELECT COUNT(*) c FROM courriels").fetchone()["c"]
                 etat = BOITE.etat() if BOITE is not None else {
                     "active": False, "message": "boîte non configurée "
                     "(KELI_IMAP_HOTE, KELI_IMAP_UTILISATEUR, KELI_IMAP_MOTDEPASSE)"}
                 return self._json(200, {"boite": etat, "traites": total,
                                         "recents": recents})
+            if path == "/api/accuses":
+                if self._require("administrer") is None:
+                    return
+                with connect(self.db_path) as conn:
+                    actif = accuse_actif(conn)
+                    compte = {r["etat"]: r["n"] for r in conn.execute(
+                        "SELECT coalesce(accuse_etat,'non_tente') AS etat, "
+                        "COUNT(*) n FROM courriels GROUP BY 1")}
+                    relais = smtp_out.etat(smtp_out.config(conn))
+                return self._json(200, {"relais": relais, "actif": actif,
+                                        "comptes": compte})
             if path == "/api/sessions":
                 if self._require("administrer") is None:
                     return
@@ -1318,6 +1522,8 @@ class Handler(BaseHTTPRequestHandler):
                                       (rec["id"],)).fetchone()["n"]
                 rec = dict(rec)
                 rec["chaine"] = etape_chaine(rec, _v)
+                with connect(self.db_path) as conn:
+                    rec["accuses"] = accuses_du_document(conn, rec["id"])
                 return self._json(200, rec)
             if path == "/api/ocr":
                 # réservé à l'administration : c'est un état d'exploitation,
@@ -1497,6 +1703,41 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path, qs = parsed.path, parse_qs(parsed.query)
         try:
+            # réglage du relais depuis l'écran : un service en production
+            # n'attend pas un redémarrage pour recevoir son relais
+            if path == "/api/accuses/relais":
+                user = self._require("administrer")
+                if user is None:
+                    return
+                corps = self._json_body()
+                with connect(self.db_path) as conn:
+                    smtp_out.enregistrer_reglages(
+                        conn,
+                        hote=(corps.get("hote") or "").strip() or None,
+                        port=int(corps["port"]) if corps.get("port") else None,
+                        securite=(corps.get("securite") or "").strip() or None,
+                        utilisateur=corps.get("utilisateur"),
+                        mot_de_passe=corps.get("mot_de_passe"),
+                        expediteur=(corps.get("expediteur") or "").strip() or None)
+                    audit(conn, None, "smtp_reglage", user["username"],
+                          f"{corps.get('hote')}:{corps.get('port')}")
+                    conn.commit()
+                    etat = smtp_out.etat(smtp_out.config(conn))
+                return self._json(200, {"relais": etat})
+            # interrupteur d'administration : l'envoi des accusés est actif
+            # par défaut, il peut être coupé sans arrêter le service
+            if path == "/api/accuses/reglage":
+                user = self._require("administrer")
+                if user is None:
+                    return
+                corps = self._json_body()
+                actif = bool(corps.get("actif", True))
+                with connect(self.db_path) as conn:
+                    regler_accuse(conn, actif)
+                    audit(conn, None, "accuse_reglage", user["username"],
+                          "envoi des accusés " + ("activé" if actif else "désactivé"))
+                    conn.commit()
+                return self._json(200, {"actif": actif})
             # passe le travailleur à la demande : réservé à l'administration
             if path == "/api/ocr/passer":
                 if self._require("administrer") is None:
@@ -1619,6 +1860,9 @@ class Handler(BaseHTTPRequestHandler):
                     "ignore": bilan["ignore"],
                     "motif": bilan["motif"],
                     "deja_vu": bilan["deja_vu"],
+                    # l'accusé est un résultat à part entière : l'agent doit
+                    # voir tout de suite s'il est parti, et pourquoi sinon
+                    "accuse": bilan.get("accuse"),
                 })
             if path == "/api/records":
                 user = self._require("deposer")
@@ -2408,7 +2652,19 @@ font-size:11.5px;word-break:break-all;color:#8fa89b}}</style></head><body>
                   ".png": "image/png", ".webmanifest": "application/manifest+json"}
         ctype = ctypes.get(os.path.splitext(target)[1], "application/octet-stream")
         with open(target, "rb") as fh:
-            return self._send(200, fh.read(), ctype=ctype)
+            donnees = fh.read()
+        # Compression à la volée : le Javascript et le CSS se compressent à
+        # 70 %, ce qui compte sur une liaison 3G. On ne compresse que si le
+        # client l'accepte, et pas les images (déjà compressées).
+        accepte = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        if accepte and len(donnees) > 1024 and \
+                os.path.splitext(target)[1] in (".html", ".css", ".js", ".svg", ".json"):
+            compresse = gzip.compress(donnees, 6)
+            if len(compresse) < len(donnees):
+                return self._send(200, compresse, ctype=ctype,
+                                  extra={"Content-Encoding": "gzip",
+                                         "Vary": "Accept-Encoding"})
+        return self._send(200, donnees, ctype=ctype)
 
 
 def seed(db_path: str, demo: bool) -> None:
