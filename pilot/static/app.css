@@ -54,6 +54,18 @@ label input,label select,label textarea{margin-top:5px;color:var(--ink)}
 .badge.confidentiel{border-color:var(--dang);color:var(--dang)}
 .badge.public{border-color:var(--acc);color:var(--acc)}
 .badge.status{background:#1b2b23;color:var(--ink);border-color:#2c4436}
+/* Ce que la machine a lu de la pièce. Trois couleurs, une seule idée :
+   vert = cherchable, ambre = pas encore, rouge = a échoué. Un gris neutre
+   pour « sans texte » : ce n'est pas une faute, un plan ou une photo n'ont
+   rien à lire. */
+.texte-lu{font-size:10.5px;letter-spacing:.02em;padding:1px 6px;border-radius:999px;
+  color:var(--acc);border:1px solid rgba(46,190,112,.35);background:rgba(46,190,112,.08)}
+.texte-attente{font-size:10.5px;padding:1px 6px;border-radius:999px;
+  color:var(--acc2);border:1px solid rgba(242,183,5,.35);background:rgba(242,183,5,.08)}
+.texte-echec{font-size:10.5px;padding:1px 6px;border-radius:999px;
+  color:var(--dang);border:1px solid rgba(214,69,69,.35);background:rgba(214,69,69,.08)}
+.texte-vide{font-size:10.5px;padding:1px 6px;border-radius:999px;
+  color:var(--muted);border:1px solid var(--line)}
 .actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
 .actions button{font-size:12px;padding:6px 10px;background:#1d3a2a;color:var(--acc)}
 .statgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:10px;margin-bottom:18px}

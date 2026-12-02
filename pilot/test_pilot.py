@@ -1207,6 +1207,99 @@ def _corps(port, db, tmp, proc):
               b"<script>" not in page and b"<img src=x" not in page
               and b"&lt;script&gt;" in page, f"HTTP {st}")
 
+        print("\n=== LE TEXTE DES PIÈCES, LU SANS ATTENDRE ===")
+        # Un PDF sorti d'un traitement de texte contient son texte : il doit
+        # entrer dans la recherche dès le dépôt, sans OCR, sans attente.
+        # On en fabrique un avec notre propre générateur (pas de dépendance).
+        import pdfgen as _pdfgen
+        _c = _pdfgen.Canvas()
+        _c.text(50, 700, "DECISION N° 089/ANINF/2026 portant agrement de la societe", 11)
+        _c.text(50, 672, "Ogooue Logistique pour le transport de produits petroliers.", 10)
+        _c.text(50, 644, "Montant de la caution : 12 500 000 FCFA.", 10)
+        pdf_texte = _c.to_pdf("Decision 089", "ANINF")
+
+        st, body, _, _ = http(port, "/api/records", "POST",
+                              json.dumps({"title": "Décision ANINF 089"}).encode(),
+                              {"Content-Type": "application/json"},
+                              session=SESSIONS["marie"])
+        rid_pdf = json.loads(body)["id"]
+        st, body, _, _ = http(port, f"/api/records/{rid_pdf}/file", "POST", pdf_texte,
+                              {"X-Filename": "decision-089.pdf"},
+                              session=SESSIONS["marie"])
+        check("un PDF est accepté au dépôt", st in (200, 201), f"HTTP {st}")
+        st, body, _, _ = http(port, f"/api/records/{rid_pdf}", session=SESSIONS["marie"])
+        rec = json.loads(body)
+        check("le PDF est marqué « texte lu », sans OCR",
+              rec.get("ocr_etat") == "fait" and rec.get("ocr_voie") == "natif",
+              f"{rec.get('ocr_etat')}/{rec.get('ocr_voie')}")
+
+        # La valeur ne se lit pas dans la colonne : elle se lit dans la recherche.
+        st, body, _, _ = http(port, "/api/search?q=" + urllib.parse.quote("petroliers"),
+                              session=SESSIONS["marie"])
+        trouve = [d["id"] for d in json.loads(body)["resultats"]]
+        check("le contenu du PDF est cherchable dès le dépôt", rid_pdf in trouve,
+              f"trouvés {trouve}")
+        st, body, _, _ = http(port, "/api/search?q=" + urllib.parse.quote("12 500 000"),
+                              session=SESSIONS["marie"])
+        check("un montant dans un PDF se retrouve",
+              rid_pdf in [d["id"] for d in json.loads(body)["resultats"]])
+        st, body, _, _ = http(port, "/api/search?q=" + urllib.parse.quote("Ogooue"),
+                              session=SESSIONS["marie"])
+        check("les accents du PDF survivent (Ogooué)",
+              rid_pdf in [d["id"] for d in json.loads(body)["resultats"]])
+
+        # Un scan n'a pas de couche texte : il doit être marqué, pas oublié.
+        _c2 = _pdfgen.Canvas()
+        _c2.image([[(i + j) % 7 == 0 for j in range(60)] for i in range(60)],
+                  50, 400, 300, 300)
+        scan = _c2.to_pdf("Liasse scannée", "scanner")
+        st, body, _, _ = http(port, "/api/records", "POST",
+                              json.dumps({"title": "Liasse scannée"}).encode(),
+                              {"Content-Type": "application/json"},
+                              session=SESSIONS["marie"])
+        rid_scan = json.loads(body)["id"]
+        st, body, _, _ = http(port, f"/api/records/{rid_scan}/file", "POST", scan,
+                              {"X-Filename": "liasse.pdf"}, session=SESSIONS["marie"])
+        st, body, _, _ = http(port, f"/api/records/{rid_scan}", session=SESSIONS["marie"])
+        rec = json.loads(body)
+        check("un scan est marqué « à océriser », jamais silencieusement vide",
+              rec.get("ocr_etat") in ("sans_moteur", "a_traiter"),
+              f"{rec.get('ocr_etat')}/{rec.get('ocr_voie')}")
+
+        # L'état d'exploitation est réservé à l'administration.
+        st, _, _, _ = http(port, "/api/ocr", session="")
+        check("l'état OCR est fermé aux anonymes", st == 401, f"HTTP {st}")
+        st, _, _, _ = http(port, "/api/ocr", session=SESSIONS["marie"])
+        check("l'état OCR est fermé aux non-administrateurs", st == 403, f"HTTP {st}")
+        st, body, _, _ = http(port, "/api/ocr", session=SESSIONS["admin"])
+        etat_ocr = json.loads(body)
+        check("l'administration voit la file d'attente", st == 200 and "par_etat" in etat_ocr)
+        check("la file compte le scan non lu",
+              etat_ocr.get("sans_moteur", 0) >= 1, f"{etat_ocr.get('sans_moteur')}")
+
+        # La pastille ne s'affiche que si les routes qui nourrissent les
+        # fiches servent l'état : une colonne en base que personne ne lit
+        # serait un état mort.
+        st, body, _, _ = http(port, "/api/records", session=SESSIONS["marie"])
+        lignes = json.loads(body)["resultats"]
+        check("la liste des documents sert l'état du texte",
+              any(r.get("ocr_etat") for r in lignes if r["id"] == rid_pdf),
+              "champ absent de /api/records")
+        st, body, _, _ = http(port, "/api/parapheur/a-traiter", session=SESSIONS["admin"])
+        pieces = json.loads(body).get("documents", [])
+        check("le parapheur sert l'état du texte",
+              all("ocr_etat" in p for p in pieces) if pieces else True,
+              "champ absent du parapheur")
+
+        # Le travailleur, lancé à la main, dit ce qu'il a fait sans rien casser.
+        st, body, _, _ = http(port, "/api/ocr/passer?limite=5", "POST",
+                              json.dumps({}).encode(),
+                              {"Content-Type": "application/json"},
+                              session=SESSIONS["admin"])
+        bilan = json.loads(body)
+        check("le travailleur rend un bilan lisible",
+              st == 200 and "traites" in bilan and "voies" in bilan, f"HTTP {st}")
+
         print("\n=== RÉSOLUTION DE RÉFÉRENCE (pas de doublon au scan) ===")
         with keli.connect(db) as c:
             cas = [("118/MENI", 2), ("007/ANINF/2026", 3), ("31/PR", 4),

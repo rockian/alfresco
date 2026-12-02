@@ -37,6 +37,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+import ocr
 import parapheur
 import webdav
 import qrdecode
@@ -269,6 +270,16 @@ def init_db(db_path: str) -> None:
         ensure_root_folders(conn)
         ensure_taxonomie(conn)
         reprendre_sequences(conn)
+        # migration : suivi du texte extrait (travailleur OCR)
+        rcols = {r["name"] for r in conn.execute("PRAGMA table_info(records)")}
+        if "ocr_etat" not in rcols:
+            conn.execute("ALTER TABLE records ADD COLUMN ocr_etat TEXT")
+            conn.execute("ALTER TABLE records ADD COLUMN ocr_le TEXT")
+            conn.execute("ALTER TABLE records ADD COLUMN ocr_voie TEXT")
+            conn.execute("ALTER TABLE records ADD COLUMN ocr_essais INTEGER NOT NULL DEFAULT 0")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_records_ocr ON records(ocr_etat)")
+            conn.commit()
+            print("[keli] migration : suivi du texte extrait ajouté")
         # migration : liens protégés par un code et journal des consultations
         lcols = {r["name"] for r in conn.execute("PRAGMA table_info(liens)")}
         if "protection" not in lcols:
@@ -295,22 +306,6 @@ def strip_accents(text: str) -> str:
     nfkd = unicodedata.normalize("NFKD", text or "")
     return "".join(c for c in nfkd if not unicodedata.combining(c)).lower()
 
-
-def extract_text(raw: bytes, filename: str) -> str:
-    """Extraction synchrone si c'est trivial, sinon 'OCR différé'.
-
-    C'est un choix d'architecture, pas une limite : les tâches lourdes
-    (OCR de scans, conversion Office) sont volontairement déportées vers
-    un travailleur nocturne sur le même serveur, pour que le dépôt d'un
-    document ne bloque jamais un agent derrière une liaison lente.
-    """
-    low = filename.lower()
-    if low.endswith((".txt", ".csv", ".md", ".log")) or not low:
-        try:
-            return raw.decode("utf-8", errors="replace")[:200_000]
-        except Exception:
-            return ""
-    return ""
 
 
 def audit(conn: sqlite3.Connection, record_id: int | None, action: str,
@@ -379,15 +374,24 @@ def attach_file(conn: sqlite3.Connection, record_id: int, raw: bytes,
     if not raw:
         raise ValueError("fichier vide")
     digest = hashlib.sha256(raw).hexdigest()
-    body = extract_text(raw, filename)
+    # Une seule lecture, qui dit aussi par quelle voie : ce que le dépôt n'a
+    # pas pu lire est confié à la file. Un scan reste marqué « à traiter »
+    # jusqu'au passage du travailleur, au lieu de disparaître dans un corps
+    # vide sans que personne ne le sache.
+    body, voie = ocr.texte_de(raw, filename)
+    etat_texte = (ocr.FAIT if voie in ("natif", "ocr", "vide") else
+                  ocr.SANS_MOTEUR if voie == "a_ocr" else ocr.A_TRAITER)
+    maintenant = now_iso()
     with _db_lock:
         conn.execute("INSERT OR REPLACE INTO blobs(record_id, data) VALUES (?,?)",
                      (record_id, raw))
         conn.execute(
             """UPDATE records SET filename=?, sha256=?, size_bytes=?,
                       body=COALESCE(NULLIF(?, ''), body),
-                      updated_at=?, version=version+1 WHERE id=?""",
-            (filename, digest, len(raw), body, now_iso(), record_id),
+                      ocr_etat=?, ocr_le=?, ocr_voie=?,
+                      ocr_essais=0, updated_at=?, version=version+1 WHERE id=?""",
+            (filename, digest, len(raw), body,
+             etat_texte, maintenant, voie, maintenant, record_id),
         )
         audit(conn, record_id, "depot_fichier", actor,
               f"{filename} ({len(raw)} o) sha256={digest[:16]}…")
@@ -1315,6 +1319,13 @@ class Handler(BaseHTTPRequestHandler):
                 rec = dict(rec)
                 rec["chaine"] = etape_chaine(rec, _v)
                 return self._json(200, rec)
+            if path == "/api/ocr":
+                # réservé à l'administration : c'est un état d'exploitation,
+                # pas une donnée de service
+                if self._require("administrer") is None:
+                    return
+                with connect(self.db_path) as conn:
+                    return self._json(200, ocr.en_attente(conn))
             m = re.fullmatch(r"/api/records/(\d+)/liens", path)
             if m:
                 with connect(self.db_path) as conn:
@@ -1353,6 +1364,7 @@ class Handler(BaseHTTPRequestHandler):
                 with connect(self.db_path) as conn:
                     rows = conn.execute(
                         """SELECT r.id, r.reference, r.title, r.status, r.updated_at,
+                                  r.classification, r.ocr_etat, r.ocr_voie,
                                   (SELECT COUNT(*) FROM visas v WHERE v.record_id=r.id) AS visas
                            FROM records r
                            WHERE r.deleted=0 AND r.status IN ('recu','en_traitement','vise')
@@ -1461,7 +1473,8 @@ class Handler(BaseHTTPRequestHandler):
                     rows = conn.execute(
                         f"""SELECT id, reference, title, doc_type, direction, correspondent,
                                    doc_date, classification, status, owner, updated_at,
-                                   size_bytes, folder_path, filename
+                                   size_bytes, folder_path, filename,
+                                   ocr_etat, ocr_voie
                             FROM records WHERE deleted=0 AND classification IN ({marks})
                             ORDER BY updated_at DESC LIMIT 100""", avec_droit).fetchall()
                     # l'état de chaîne accompagne chaque ligne : la carte de
@@ -1482,8 +1495,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        path = parsed.path
+        path, qs = parsed.path, parse_qs(parsed.query)
         try:
+            # passe le travailleur à la demande : réservé à l'administration
+            if path == "/api/ocr/passer":
+                if self._require("administrer") is None:
+                    return
+                with connect(self.db_path) as conn:
+                    bilan = ocr.passer(conn, limite=int((qs.get("limite") or ["10"])[0]))
+                return self._json(200, bilan)
             # Soumission du code d'un lien protégé. C'est un formulaire HTML,
             # pas du JSON : d'où le corps analysé en paires clé=valeur.
             m = re.fullmatch(r"/lien/([A-Za-z0-9_-]{12,64})", path)
@@ -2481,6 +2501,59 @@ def seed_users(db_path: str, demo: bool) -> None:
         conn.commit()
 
 
+TRAVAILLEUR_OCR = None
+
+
+def _boucle_ocr(db_path: str, intervalle: float = 60.0) -> None:
+    """Le travailleur de fond : balaie la file, dort, recommence.
+
+    Il est discret par construction : une passe qui ne trouve rien ne dit
+    rien. Un serveur qui bavarde toutes les minutes finit par être ignoré,
+    et c'est précisément au moment où il aurait quelque chose à dire qu'on
+    ne le lirait plus.
+    """
+    while True:
+        try:
+            with connect(db_path) as conn:
+                bilan = ocr.passer(conn, limite=20)
+            if bilan["traites"]:
+                voies = ", ".join(f"{k}={v}" for k, v in bilan["voies"].items())
+                print(f"[ocr] {bilan['traites']} pièce(s) examinée(s), "
+                      f"{bilan['lus']} enrichie(s) ({voies})")
+        except Exception as exc:      # un incident ne doit pas tuer le fil
+            print(f"[ocr] incident ignoré : {type(exc).__name__}: {exc}")
+        time.sleep(intervalle)
+
+
+def traiter_ocr(db_path: str, limite: int = 50, boucle: bool = False,
+                intervalle: float = 60.0) -> dict:
+    """Passe le travailleur OCR sur la base : une fois, ou en boucle.
+
+    En boucle, il balaie la file toutes les `intervalle` secondes. C'est la
+    forme prévue pour la nuit : le service reste vif pour les agents pendant
+    que les scans se laissent lire.
+    """
+    total = {"passes": 0, "traites": 0, "lus": 0}
+    while True:
+        with connect(db_path) as conn:
+            bilan = ocr.passer(conn, limite=limite)
+        total["passes"] += 1
+        total["traites"] += bilan["traites"]
+        total["lus"] += bilan["lus"]
+        if bilan["traites"]:
+            voies = ", ".join(f"{k}={v}" for k, v in bilan["voies"].items()) or "rien"
+            print(f"[ocr] passe {total['passes']} : {bilan['traites']} document(s), "
+                  f"{bilan['lus']} avec du texte ({voies})")
+        if not boucle:
+            if bilan["sans_moteur"]:
+                print(f"[ocr] {bilan['sans_moteur']} image(s) en attente : "
+                      "installez Tesseract pour les lire (apt install tesseract-ocr "
+                      "tesseract-ocr-fra)")
+            return {**bilan, **total}
+        if bilan["traites"] == 0:
+            time.sleep(intervalle)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="KELI — noyau documentaire souverain")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8080)))
@@ -2488,7 +2561,25 @@ def main() -> None:
     ap.add_argument("--db", default=os.environ.get("KELI_DB", DEFAULT_DB))
     ap.add_argument("--no-demo", action="store_true")
     ap.add_argument("--quiet", action="store_true")
+    # travailleur OCR : `--ocr` traite la file une fois puis sort ;
+    # `--ocr --ocr-boucle` reste pour la nuit.
+    ap.add_argument("--ocr", action="store_true",
+                    help="traiter les documents en attente de texte, puis sortir")
+    ap.add_argument("--ocr-boucle", action="store_true",
+                    help="rester et balayer la file toutes les --ocr-intervalle secondes")
+    ap.add_argument("--ocr-intervalle", type=float, default=60.0)
+    ap.add_argument("--ocr-limite", type=int, default=50)
     args = ap.parse_args()
+
+    if args.ocr or args.ocr_boucle:
+        init_db(args.db)          # applique les migrations si besoin
+        bilan = traiter_ocr(args.db, limite=args.ocr_limite,
+                            boucle=args.ocr_boucle,
+                            intervalle=args.ocr_intervalle)
+        if not args.ocr_boucle:
+            print(f"[ocr] terminé : {bilan['traites']} document(s) examiné(s), "
+                  f"{bilan['lus']} enrichi(s)")
+        return
 
     t0 = time.time()
     init_db(args.db)
@@ -2514,6 +2605,16 @@ def main() -> None:
                                      interval=float(os.environ.get("KELI_HOTFOLDER_INTERVAL", 2.0)))
         HOTFOLDER.start()
         print(f"[keli] dossier surveillé : {hot_dir}")
+
+    # travailleur OCR : en tâche de fond, il rattrape les scans sans bloquer
+    # le dépôt. Il ne démarre que si un moteur est installé — sans lui il
+    # n'aurait rien à faire, et le signaler à chaque minute serait du bruit.
+    global TRAVAILLEUR_OCR
+    if ocr.moteur() and os.environ.get("KELI_OCR_AUTO", "1") != "0":
+        TRAVAILLEUR_OCR = threading.Thread(
+            target=_boucle_ocr, args=(args.db,), daemon=True,
+            name="ocr").start()
+        print(f"[keli] travailleur OCR en tâche de fond ({ocr.langues()})")
 
     # boîte aux lettres : le courrier entre dans le circuit sans qu'on l'y pousse
     global BOITE

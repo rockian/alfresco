@@ -249,7 +249,7 @@ personnalisation promise, c'est la zone 3.
 
 ### 5.2 Ce que le prototype démontre (mesuré, pas promis)
 
-Résultats de `python3 pilot/test_pilot.py` — **204 vérifications, 204 réussies** — et de
+Résultats de `python3 pilot/test_pilot.py` — **215 vérifications, 215 réussies** — et de
 `python3 pilot/test_imap.py` — **21 vérifications** :
 
 | Propriété | Mesure |
@@ -259,6 +259,7 @@ Résultats de `python3 pilot/test_pilot.py` — **204 vérifications, 204 réuss
 | Ingestion d'un document | **2,6 ms** |
 | Recherche plein texte, médiane (300 documents) | **1,9 ms** |
 | Recherche plein texte, p95 | **3,7 ms** |
+| Lecture de la couche texte d'un PDF de 40 pages | **17 ms** (83 589 caractères) |
 | Interface complète (HTML + CSS + JS + connexion) | **30,8 Ko** |
 | Synchronisation initiale (5 documents) | 2,8 Ko |
 | Synchronisation suivante (rien de neuf) | **0,1 Ko** |
@@ -278,7 +279,12 @@ Fonctions couvertes par le prototype :
 - **taxonomie réglée par l'administration**, en français : *Courrier Arrivée*, *Courrier
   Départ*, *Pièces Comptables*, *Marchés & Contrats*, *Ressources Humaines*, avec création,
   renommage et désactivation des types sans toucher au code ;
-- **indexation automatique** du texte extrait des pièces jointes ;
+- **indexation automatique** du texte extrait des pièces jointes, y compris la **couche
+  texte des PDF** (lecture maison, sans dépendance : 40 pages en 17 ms) — un PDF déposé
+  est cherchable dès le dépôt, par son contenu et par ses montants ;
+- **travailleur OCR différé** pour les scans, avec état visible sur chaque fiche
+  (`texte lu` / `à océriser` / `lecture à repasser` / `sans texte`) : une pièce non lue
+  est signalée, jamais silencieusement vide ;
 - **recherche** plein texte insensible aux accents et à la casse, avec extraits surlignés ;
 - **cloisonnement des habilitations** (public / interne / confidentiel) appliqué **dans la
   requête SQL**, pas seulement dans l'interface ;

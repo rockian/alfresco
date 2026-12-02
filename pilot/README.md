@@ -171,6 +171,87 @@ fonctionne que sur des images synthétiques.
 | Correction Reed-Solomon (1, 2 et 3 erreurs) | **6/6** à chaque palier |
 | Détection des repères sur image 370×370 | 3 centres, module exact |
 
+## Le texte des pièces, lu sans qu'on attende
+
+**Le problème.** Un scan n'est pas un document : c'est une image. Sans OCR, la
+moitié d'un fonds de courrier est **invisible à la recherche** — l'agent qui
+tape « Ogooué » ne trouve pas la décision qui l'accorde, conclut qu'elle
+n'existe pas, et rappelle le service émetteur. C'est le défaut qui fait
+abandonner une GED : elle est pleine, et elle ne trouve rien.
+
+### Ce que le dépôt lit, et ce qu'il confie
+
+| Ce qu'on dépose | Ce qui se passe au dépôt | Ce qui se passe ensuite |
+|---|---|---|
+| `.txt`, `.csv`, `.md`, `.log` | texte lu (instantané) | — |
+| **PDF produit par un logiciel** | **couche texte extraite** (instantané) | — |
+| PDF scanné (page image) | aucune couche texte | file d'attente → OCR |
+| `.png`, `.jpg`, `.tif` | aucune couche texte | file d'attente → OCR |
+
+Le **PDF texte** est le cas le plus fréquent dans une administration : Word,
+LibreOffice et les messageries produisent tous des PDF avec leur texte. Notre
+lecteur (`ocr.texte_du_pdf`) décompresse les flux du PDF et en extrait les
+chaînes affichées — sans pypdf, sans fitz, sans aucune dépendance. Mesure :
+**40 pages en 17 ms**, accents et références préservés.
+
+### Le travailleur
+
+```
+python3 pilot/app.py --ocr                 # une passe, puis sortir
+python3 pilot/app.py --ocr --ocr-boucle    # rester pour la nuit
+```
+
+Le serveur lance le sien dès qu'un moteur est détecté (`KELI_OCR_AUTO=0` pour
+l'en empêcher). Il prend les pièces **une par une**, les marque « en cours »
+avant de les traiter : deux instances ne se marchent pas dessus, et un arrêt
+brutal laisse une trace au lieu d'un document silencieusement perdu. La
+concurrence est assurée par un verrou optimiste en SQL (`UPDATE … WHERE
+ocr_etat IN (…)`), pas par un cadenas en mémoire.
+
+### Trois principes
+
+1. **Le dépôt ne doit jamais attendre.** L'OCR d'une page prend 1 à 3 s ;
+   trente pages, une minute. Un agent sur une liaison 3G n'attend pas ça : le
+   lourd va au travailleur, qui travaille la nuit.
+2. **Le natif d'abord.** Un PDF qui contient son texte passe à l'OCR pour
+   rien : plus lent *et* moins fidèle. On ne fait appel au moteur que si la
+   couche texte est vide.
+3. **Rien ne casse quand le moteur manque.** Tesseract est un paquet système
+   qu'un déploiement peut ne pas avoir. Sans lui, le module lit quand même les
+   PDF texte, marque le reste `sans_moteur`, et le dit. Un scan non lu **vaut
+   mieux qu'un service en panne** — et bien mieux qu'un corps vide sans que
+   personne ne sache pourquoi la recherche ne trouve rien.
+
+### L'état est visible, pas implicite
+
+Chaque fiche porte une pastille : `⌕ texte lu` (vert), `⌕ à océriser` (ambre),
+`⌕ lecture à repasser` (rouge), `— sans texte` (gris, pour un plan ou une
+photo : ce n'est pas une faute). L'administration dispose de `GET /api/ocr`
+(file et moteur) et `POST /api/ocr/passer` (une passe à la demande) — tous deux
+**refusés hors du rôle administrateur** : c'est un état d'exploitation, pas une
+donnée de service.
+
+### Ce que ça change, en clair
+
+| Épreuve | Avant | Après |
+|---|---|---|
+| « petroliers » dans un PDF déposé | 0 résultat | **trouvé** |
+| « 12 500 000 » (un montant) | 0 résultat | **trouvé** |
+| « Ogooué » avec accent | 0 résultat | **trouvé** |
+| Un PDF de 40 pages | ignoré | **83 589 caractères en 17 ms** |
+| Un scan sans moteur | corps vide, sans explication | **marqué `sans_moteur`, listé** |
+
+### Installation du moteur
+
+```bash
+apt install tesseract-ocr tesseract-ocr-fra   # Debian / Ubuntu
+# ou, sur un poste Windows : KELI_TESSERACT=C:\Program Files\Tesseract-OCR\tesseract.exe
+```
+
+`KELI_OCR_LANGUES` règle les langues (`fra+eng` par défaut). Le module essaie
+`fra+eng`, puis `fra`, puis `eng`, puis sans langue : une langue absente du
+système ne fait pas échouer la passe.
+
 ## Trois champs, et la taxonomie que l'administration choisit
 
 **Le problème.** Un formulaire à huit champs obligatoires est la première cause
@@ -646,13 +727,15 @@ c'est suffisant puisque chaque consultation est consignée dans l'audit.
   « arrivee », « arrivé », « arrivée », « arriver » convergent tous vers `arriv`.
 - **Habilitations appliquées dans la requête SQL**, pas dans l'interface. Une cloisonnement
   côté client n'est pas un cloisonnement.
-- **Extraction de texte synchrone seulement si triviale.** L'OCR de scans doit être un
-  travailleur nocturne : un agent derrière une liaison lente ne doit jamais attendre une
-  conversion.
+- **Extraction de texte synchrone seulement si triviale, le reste au travailleur.**
+  La couche texte d'un PDF est lue au dépôt (instantanée) ; l'OCR des scans part à la
+  file et se fait la nuit. Un agent derrière une liaison lente n'attend jamais une
+  conversion — voir « Le texte des pièces, lu sans qu'on attende ».
 
 ## Ce que le pilote ne fait pas
 
-Gestion de versions fine, coffre de signatures qualifiées, OCR de qualité, records management
+Gestion de versions fine, coffre de signatures qualifiées, OCR de **documents manuscrits**
+(Tesseract ne sait pas lire une écriture), records management
 certifié DoD 5015.2, fédération avec des systèmes tiers. Côté courrier : envoi SMTP des
 accusés, relève des messages déjà lus, rendu HTML. Voir la section 5.3 du document principal
 pour la liste complète et les raisons.

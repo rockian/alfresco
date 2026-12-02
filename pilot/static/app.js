@@ -104,6 +104,31 @@ const filChaine = (chaine) => {
   return `<div class="chaine">${morceaux.join('')}${reste}</div>`;
 };
 
+/* Ce que la machine a pu lire de la pièce. Le silence serait le pire des
+   états : un scan non lu n'est pas trouvable, et l'agent qui chercherait
+   « Ogooué » dans un courrier scanné conclurait à tort qu'il n'existe pas.
+   La pastille ne promet que ce qui a été fait : « texte lu » pour la couche
+   native, « texte reconnu » après OCR, « à océriser » pour le reste. */
+const pastilleTexte = (d) => {
+  const etat = d.ocr_etat, voie = d.ocr_voie;
+  if (!etat) return '';
+  if (etat === 'fait') {
+    if (voie === 'natif') return '<span class="texte-lu" title="Le texte de la pièce est cherchable">⌕ texte lu</span>';
+    if (voie === 'ocr') return '<span class="texte-lu" title="Texte reconnu par OCR">⌕ texte reconnu</span>';
+    if (voie === 'vide') return '<span class="texte-vide" title="Aucun texte exploitable">— sans texte</span>';
+    return '';
+  }
+  if (etat === 'sans_moteur')
+    return '<span class="texte-attente" title="Scan non lu : le moteur OCR n\'est pas installé sur ce serveur">⌕ à océriser</span>';
+  if (etat === 'echec')
+    return '<span class="texte-echec" title="La lecture a échoué ; elle sera retentée">⌕ lecture à repasser</span>';
+  if (etat === 'en_cours')
+    return '<span class="texte-attente">⌕ lecture en cours…</span>';
+  if (etat === 'a_traiter')
+    return '<span class="texte-attente" title="En attente du travailleur">⌕ à océriser</span>';
+  return '';
+};
+
 const docCard = (d, extrait) => `
   <article class="doc">
     <h3>${esc(d.title)}</h3>
@@ -115,6 +140,7 @@ const docCard = (d, extrait) => `
       <span>${esc((d.doc_date || '').slice(0, 10))}</span>
       ${d.folder_path ? `<span class="dossier">📁 ${esc(d.folder_path)}</span>` : ''}
       ${d.has_file || d.size_bytes ? '<span>🔒 SHA‑256</span>' : ''}
+      ${pastilleTexte(d)}
     </div>
     ${extrait ? `<div class="extrait">${extrait}</div>` : ''}
     ${actionLien(d)}
