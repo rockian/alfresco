@@ -510,8 +510,41 @@ def visas_raw(conn: sqlite3.Connection, record_id: int) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def verify_url(record: dict) -> str:
-    return f"https://ged.example.ga/verifier/{record['id']}"
+def reference_courte(record: dict) -> str:
+    """La forme qu'on peut imprimer et recopier : le numéro, pas l'intitulé.
+
+    Beaucoup de courriers sont enregistrés sous leur objet complet
+    (« Courrier arrivé n° 0432/2026/SGG »). Imprimer cela dans une URL donne
+    une adresse de 74 caractères, que le vérificateur ne recopiera jamais et
+    que le PDF tronquera. On en extrait donc le numéro officiel
+    (« 0432/2026/SGG »), qui est la forme utilisée à l'oral et sur le
+    tampon ; l'intitulé complet reste retrouvé par find_by_reference.
+    """
+    ref = (record.get("reference") or "").strip()
+    if not ref:
+        return str(record["id"])
+    m = re.search(r"\d{1,6}\s*/\s*\d{4}\s*/\s*[A-Z]{1,6}", ref)
+    if m:
+        return m.group(0).replace(" ", "")
+    return ref
+
+
+def verify_url(record: dict, cle: bytes | None = None) -> str:
+    """URL de vérification imprimée sur le bordereau et encodée dans le QR.
+
+    Elle porte la **référence** et son cachet, jamais l'identifiant seul :
+    sans cachet, /verifier/1, /verifier/2, /verifier/3… laisseraient
+    énumérer tout le fonds. Le cachet est un HMAC de la référence, recalculé
+    à partir d'une clé conservée dans la base — un jeton de lien dirait
+    « ce document », un cachet dit « cette référence-là ».
+    """
+    from urllib.parse import quote
+    ref = reference_courte(record)
+    url = f"{liens.base_url()}/verifier/{quote(ref, safe='')}"
+    if cle:
+        from auth import cachet_reference
+        url += "?c=" + cachet_reference(ref, cle)
+    return url
 
 
 # ─────────────────────────────────────────────────── dossiers (WebDAV)
@@ -844,8 +877,11 @@ def parse_qr_payload(text: str) -> str | None:
     if text.startswith("KELI|"):
         parts = text.split("|")
         return parts[1] if len(parts) > 1 else None
-    m = re.search(r"/verifier/(\d+)", text)
-    return m.group(1) if m else None
+    m = re.search(r"/verifier/([^/?#\s]+)", text)
+    if m:
+        from urllib.parse import unquote
+        return unquote(m.group(1))
+    return None
 
 
 def find_by_reference(conn: sqlite3.Connection, ref: str):
@@ -1264,7 +1300,9 @@ class Handler(BaseHTTPRequestHandler):
                 if self._require("lire", record) is None:
                     return
                 with connect(self.db_path) as conn:
-                    pdf = parapheur.bordereau_impression(record, verify_url(record))
+                    from auth import cle_cachet
+                    url = verify_url(record, cle_cachet(conn))
+                pdf = parapheur.bordereau_impression(record, url)
                 return self._send(200, pdf, ctype="application/pdf", extra={
                     "Content-Disposition": f'attachment; filename="bordereau-{rid}.pdf"'})
             m = re.fullmatch(r"/api/records/(\d+)/garde\.pdf", path)
@@ -1275,7 +1313,9 @@ class Handler(BaseHTTPRequestHandler):
                 if self._require("lire", record) is None:
                     return
                 with connect(self.db_path) as conn:
-                    pdf = parapheur.page_de_garde(record, verify_url(record))
+                    from auth import cle_cachet
+                    url = verify_url(record, cle_cachet(conn))
+                pdf = parapheur.page_de_garde(record, url)
                 return self._send(200, pdf, ctype="application/pdf", extra={
                     "Content-Disposition": f'inline; filename="garde-{rid}.pdf"'})
             m = re.fullmatch(r"/lien/([A-Za-z0-9_-]{12,64})", path)
@@ -1296,9 +1336,10 @@ class Handler(BaseHTTPRequestHandler):
                 if self._require("lire", rec) is None:
                     return
                 return self._page_lien_interne(rec)
-            m = re.fullmatch(r"/verifier/(\d+)", path)
+            m = re.fullmatch(r"/verifier/([^/?#]+)", path)
             if m:
-                return self._page_verification(int(m.group(1)))
+                cachet = (parse_qs(urlparse(self.path).query).get("c") or [""])[0]
+                return self._page_verification(unquote(m.group(1)), cachet)
             m = re.fullmatch(r"/api/records/(\d+)/file", path)
             if m:
                 with connect(self.db_path) as conn:
@@ -1993,17 +2034,32 @@ h1{{font-size:19px;color:#e2584d}}p{{color:#8fa89b}}</style></head><body>
             rec.get("reference", "Document"),
             "Document consultable depuis l'application.")
 
-    def _page_verification(self, record_id: int):
-        """Page publique cible du QR : prouve l'authenticité d'un document."""
-        try:
-            with connect(self.db_path) as conn:
-                record = get_record(conn, record_id)
-                visas = list_visas(conn, record_id)
-                blob = conn.execute("SELECT data FROM blobs WHERE record_id=?",
-                                    (record_id,)).fetchone()
-        except KeyError:
-            return self._send(404, b"<h1>Document introuvable</h1>",
-                              ctype="text/html; charset=utf-8")
+    def _page_verification(self, cle_doc: str, cachet: str = ""):
+        """Page publique cible du QR : prouve l'authenticité d'un document.
+
+        `cle_doc` est la référence (ou, à défaut, l'identifiant numérique) ;
+        `cachet` est le HMAC court de cette référence. Sans cachet valide, la
+        page refuse : sinon /verifier/1, /verifier/2… énuméreraient le fonds.
+        """
+        from auth import cle_cachet, cachet_reference
+        with connect(self.db_path) as conn:
+            cle = cle_cachet(conn)
+            trouve = find_by_reference(conn, cle_doc)
+            if trouve is None:
+                return self._page_lien_erreur("Référence inconnue",
+                                              "Aucun document ne porte cette référence.")
+            record = get_record(conn, int(trouve))
+            ref = reference_courte(record)
+            attendu = cachet_reference(ref, cle)
+            if cachet != attendu:
+                return self._page_lien_erreur(
+                    "Vérification impossible",
+                    "Le cachet de cette adresse ne correspond pas à la référence. "
+                    "Scannez le QR du bordereau, ou recopiez l'adresse entière.")
+            visas = list_visas(conn, record["id"])
+            record_id = record["id"]
+            blob = conn.execute("SELECT data FROM blobs WHERE record_id=?",
+                                (record_id,)).fetchone()
 
         # l'empreinte du fichier est recalculée : c'est la vérification
         conforme = None

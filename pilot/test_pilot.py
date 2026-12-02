@@ -432,8 +432,27 @@ def _corps(port, db, tmp, proc):
         check("le bordereau imprimable est généré",
               st == 200 and pdf2.startswith(b"%PDF"), f"{len(pdf2)} o")
 
-        st, html, _, cookie = http(port, f"/verifier/{pid}")
-        check("la page de vérification répond", st == 200 and b"INT" in html.upper())
+        # /verifier/{id} est fermé (énumération) ; l'adresse du bordereau porte
+        # la référence et son cachet — on la relit dans le PDF lui-même.
+        st, _, _, cookie = http(port, f"/verifier/{pid}")
+        check("l'identifiant seul n'ouvre plus la page de vérification", st == 404,
+              f"HTTP {st}")
+        import re as _re2, zlib as _z2, urllib.parse as _up2
+        # le bordereau ne porte l'URL que dans son QR (illisible en texte) :
+        # c'est la page de garde qui l'imprime en clair.
+        st, _garde, _, cookie = http(port, f"/api/records/{pid}/garde.pdf")
+        _morceaux = [_garde]
+        for _m in _re2.finditer(rb"stream\r?\n", _garde):
+            try:
+                _morceaux.append(_z2.decompress(_garde[_m.end():_garde.find(b"endstream", _m.end())]))
+            except Exception:
+                pass
+        _urls = _re2.findall(rb"https?://[^\s)]{10,140}", b" ".join(_morceaux))
+        _chemin = (_urls[0].decode("latin-1").split("ged.example.ga", 1)[-1].rstrip("\\")
+                   if _urls else f"/verifier/{pid}")
+        st, html, _, cookie = http(port, _chemin)
+        check("la page de vérification répond à l'adresse du bordereau",
+              st == 200 and b"INT" in html.upper(), _chemin[:60])
 
         # le signataire fait avancer le circuit
         for cible in ("en_traitement", "vise"):
@@ -805,8 +824,11 @@ def _corps(port, db, tmp, proc):
         lien = json.loads(body)
         check("un viseur crée un lien sur un document public", st == 201 and lien["url"],
               lien.get("url", "")[:46])
+        # on ne teste pas l'absence du caractère « 2 » (un jeton peut en
+        # contenir un par hasard) mais l'absence de toute forme identifiante
+        _jeton = lien["url"].rsplit("/", 1)[1]
         check("l'URL est un jeton opaque, pas un identifiant",
-              str(2) not in lien["url"].rsplit("/", 1)[1], lien["url"].rsplit("/", 1)[1])
+              len(_jeton) >= 20 and _jeton != "2" and not _jeton.isdigit(), _jeton)
         check("le format « à coller » tient sur une ligne",
               "\n" not in lien["a_coller"] and lien["url"] in lien["a_coller"])
 
@@ -836,6 +858,12 @@ def _corps(port, db, tmp, proc):
         check("la page n'expose pas le correspondant ni le corps",
               "Minist\xc3\xa8re de l'\xc3\x89ducation".encode("latin-1") not in page
               and b"chefs d" not in page)
+        # Un courrier nominatif ne doit pas livrer le nom du destinataire à
+        # quiconque recopie l'adresse dans une barre d'adresse.
+        _noms = ["Marie-Th", "Ondo", "Nze", "Boulingui", "pierre", "aline"]
+        check("la page ne livre aucun nom d'agent (RGPD, loi 025-2023)",
+              not any(n.encode() in page for n in _noms),
+              ", ".join(n for n in _noms if n.encode() in page) or "aucun")
 
         st, fichier, _, _ = http(port, "/lien/" + lien["jeton"] + "/fichier", session="")
         check("la pièce se télécharge par le lien", st == 200, f"HTTP {st}")
@@ -878,6 +906,77 @@ def _corps(port, db, tmp, proc):
               f"HTTP {st}")
         st, _, _, _ = http(port, "/lien/" + lien["jeton"] + "/fichier", session="")
         check("la pièce du lien révoqué est refusée (410)", st == 410, f"HTTP {st}")
+
+        print("\n=== VÉRIFICATION PUBLIQUE : LE CACHET FERME L'ÉNUMÉRATION ===")
+        import hmac as _hmac, base64 as _b64
+        with sqlite3.connect(db) as c:
+            c.row_factory = sqlite3.Row
+            ligne = c.execute("SELECT valeur FROM secrets WHERE nom='cachet'").fetchone()
+            cle = bytes.fromhex(ligne[0])
+            doc = c.execute("SELECT id, reference, sha256 FROM records WHERE id=2").fetchone()
+        def _reference_courte(r):
+            """La même règle que l'application : le numéro s'il existe."""
+            import re as _r
+            ref = (r or "").strip()
+            m = _r.search(r"\d{1,6}\s*/\s*\d{4}\s*/\s*[A-Z]{1,6}", ref)
+            return m.group(0).replace(" ", "") if m else ref
+        ref_courte = _reference_courte(doc["reference"])
+        cachet = _b64.b32encode(_hmac.new(cle, ("ref:" + ref_courte).encode(),
+                                          hashlib.sha256).digest())[:8].decode().lower()
+        import urllib.parse as _up0
+        addr = "/verifier/" + _up0.quote(ref_courte, safe="") + "?c=" + cachet
+
+        st, page, _, _ = http(port, addr, session="")
+        check("l'adresse du bordereau ouvre la page sans session", st == 200, f"HTTP {st}")
+        check("la page nomme le document",
+              ref_courte.encode() in page or b"118/MENI" in page, ref_courte)
+        check("elle affiche l'intégrité CONFORME", "CONFORME".encode() in page)
+
+        st, _, _, _ = http(port, "/verifier/118%2FMENI", session="")
+        st, _, _, _ = http(port, "/verifier/" + _up0.quote(ref_courte, safe=""), session="")
+        check("la référence sans cachet est refusée (404)", st == 404, f"HTTP {st}")
+        st, _, _, _ = http(port, "/verifier/" + _up0.quote(ref_courte, safe="") + "?c=zzzzzzzz", session="")
+        check("un cachet faux est refusé (404)", st == 404, f"HTTP {st}")
+        ouverts = 0
+        for i in range(1, 6):
+            st, _, _, _ = http(port, f"/verifier/{i}", session="")
+            ouverts += (st == 200)
+        check("l'ancienne forme /verifier/1..5 n'ouvre plus rien", ouverts == 0,
+              f"{ouverts} page(s) ouverte(s)")
+        st, _, _, _ = http(port, "/verifier/1234%2F2026%2FXXX?c=" + cachet, session="")
+        check("un cachet valide ne sert pas pour une autre référence", st == 404, f"HTTP {st}")
+
+        # le cachet se retrouve sur le papier, et la page offerte ouvre la bonne page
+        st, pdf, _, _ = http(port, f"/api/records/{doc['id']}/garde.pdf", session=SESSIONS["marie"])
+        import re as _re, zlib as _zlib
+        morceaux = [pdf]
+        for m in _re.finditer(rb"stream\r?\n", pdf):
+            try:
+                morceaux.append(_zlib.decompress(pdf[m.end():pdf.find(b"endstream", m.end())]))
+            except Exception:
+                pass
+        texte = b" ".join(morceaux)
+        import urllib.parse as _up
+        found = _re.findall(rb"https?://[^\s)]{10,120}", texte)
+        check("la page de garde imprime l'URL de vérification", bool(found),
+              found[0].decode("latin-1")[:56] if found else "aucune URL")
+        if found:
+            chemin = found[0].decode("latin-1").split("ged.example.ga", 1)[-1].rstrip("\\")
+            st, page, _, _ = http(port, chemin, session="")
+            check("l'URL imprimée mène à la page de vérification", st == 200, f"HTTP {st}")
+            check("elle porte le cachet, pas seulement la référence", "?c=" in chemin, chemin)
+
+        # l'altération d'un octet doit être vue
+        with sqlite3.connect(db) as c:
+            c.execute("UPDATE blobs SET data=? WHERE record_id=2", (b"contenu falsifie",))
+        st, page, _, _ = http(port, addr, session="")
+        check("un fichier altéré est signalé ALTÉRÉ",
+              st == 200 and "ALTÉRÉ".encode() in page)
+        with sqlite3.connect(db) as c:
+            c.execute("UPDATE blobs SET data=? WHERE record_id=2",
+                      (corps_fichier,))
+        st, page, _, _ = http(port, addr, session="")
+        check("rétabli, il repasse CONFORME", "CONFORME".encode() in page)
 
         print("\n=== RÉSOLUTION DE RÉFÉRENCE (pas de doublon au scan) ===")
         with keli.connect(db) as c:
