@@ -82,7 +82,66 @@ const docCard = (d, extrait) => `
       ${d.has_file || d.size_bytes ? '<span>🔒 SHA‑256</span>' : ''}
     </div>
     ${extrait ? `<div class="extrait">${extrait}</div>` : ''}
+    ${actionLien(d)}
   </article>`;
+
+/* ── Lien permanent pour l'ERP ───────────────────────────────
+   Un lien ouvert n'a de sens que sur un document public ; ailleurs on
+   propose le lien interne, qui exige une session. Le geste est réservé
+   aux viseurs : c'est le serveur qui tranche, l'affichage ne fait que
+   ne pas proposer l'impossible. */
+const actionLien = (d) => {
+  if ((window.KELI_NIVEAU ?? 0) < 2) return '';
+  return `<div class="lien-erp">
+      <button class="btn-lien" data-id="${d.id}" data-public="${d.classification === 'public' ? 1 : 0}">
+        🔗 Lien pour l'ERP</button>
+      <span class="lien-sortie"></span>
+    </div>`;
+};
+
+document.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('.btn-lien');
+  if (!btn) return;
+  const sortie = btn.parentElement.querySelector('.lien-sortie');
+  if (!btn.dataset.public) {
+    sortie.innerHTML = '<em>Document non public : utilisez le lien interne ' +
+      '<code>/document/' + btn.dataset.id + '</code>, qui exige une session.</em>';
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const r = await api(`/api/records/${btn.dataset.id}/liens`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ libelle: 'lien ERP' }),
+    });
+    const url = r.url;
+    sortie.innerHTML =
+      '<code class="url-lien">' + esc(url) + '</code>' +
+      '<button class="btn-copier">Copier</button>' +
+      '<span class="note-lien">Collez cette adresse dans le champ pièce jointe ' +
+      'de l\'écriture Sage ou SAP. Elle reste valable après un renommage.</span>';
+    sortie.querySelector('.btn-copier').addEventListener('click', async (e) => {
+      try {
+        await navigator.clipboard.writeText(url);
+        e.target.textContent = 'Copié';
+      } catch (_) {
+        // clipboard refusé (http, permissions) : on sélectionne le texte
+        const c = sortie.querySelector('.url-lien');
+        const plage = document.createRange();
+        plage.selectNodeContents(c);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(plage);
+        e.target.textContent = 'Sélectionné — Ctrl+C';
+      }
+    });
+  } catch (err) {
+    sortie.innerHTML = '<em>' + esc(err.message || 'lien impossible') + '</em>';
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 /* ── Taxonomie : écran d'administration ───────────────────── */
 async function loadTaxonomie() {

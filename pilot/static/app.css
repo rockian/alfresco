@@ -78,3 +78,22 @@ footer{text-align:center;color:var(--muted);font-size:11.5px;padding:18px 12px 2
 .xrow code{font-family:var(--mono);font-size:12px;color:var(--acc);word-break:break-all}
 .branch{font-family:var(--mono);font-size:12.5px;color:var(--ink);padding:4px 0;
   border-bottom:1px solid var(--line)}
+
+/* ── Lien permanent pour l'ERP ─────────────────────────────── */
+.lien-erp{margin-top:10px;padding-top:10px;border-top:1px dashed var(--line)}
+.btn-lien{background:transparent;border:1px solid var(--line);color:var(--acc2);
+  border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer;
+  font-family:inherit;transition:border-color .15s,color .15s}
+.btn-lien:hover:not(:disabled){border-color:var(--acc);color:var(--acc)}
+.btn-lien:disabled{opacity:.5;cursor:wait}
+.lien-sortie{display:block;margin-top:8px;font-size:12px;color:var(--muted)}
+.lien-sortie code.url-lien{display:block;font-family:var(--mono);font-size:12px;
+  color:var(--ink);background:var(--bg);border:1px solid var(--line);
+  border-radius:6px;padding:7px 9px;margin-bottom:6px;
+  word-break:break-all;user-select:all}
+.btn-copier{background:var(--acc);color:#06120c;border:0;border-radius:6px;
+  padding:5px 12px;font-size:12px;font-family:inherit;font-weight:600;
+  cursor:pointer;margin-right:8px}
+.btn-copier:hover{filter:brightness(1.1)}
+.note-lien{display:block;margin-top:7px;line-height:1.45;font-size:11.5px;
+  color:var(--muted)}

@@ -510,6 +510,18 @@ def visas_raw(conn: sqlite3.Connection, record_id: int) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def e(x) -> str:
+    """Échappement HTML — la page du lien est publique, donc exposée.
+
+    Un nom de correspondant ou un titre saisis par un agent finissent dans
+    du HTML servi sans authentification : sans échappement, un titre bien
+    choisi exécuterait du script chez le comptable qui ouvre le lien.
+    """
+    return (str(x if x is not None else "")
+            .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&#39;"))
+
+
 def reference_courte(record: dict) -> str:
     """La forme qu'on peut imprimer et recopier : le numéro, pas l'intitulé.
 
@@ -1963,11 +1975,13 @@ class Handler(BaseHTTPRequestHandler):
         etat = "—" if conforme is None else ("CONFORME" if conforme else "ALTÉRÉ")
         couleur = "#8fa89b" if conforme is None else ("#2fbf71" if conforme else "#e2584d")
         vises = "".join(
-            f"<tr><td>{v['role']}</td><td>{v['at'][:10]}</td></tr>"
-            for v in visas) or "<tr><td colspan=2>Aucun visa.</td></tr>"
+            f"<tr><td>{e(v['role'])}</td>"
+            f"<td>{e(v.get('signer_name') or '—')}</td>"
+            f"<td>{e(v['at'][:10])}</td></tr>"
+            for v in visas) or "<tr><td colspan=3>Aucun visa.</td></tr>"
         return self._send(200, f"""<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{rec.get('reference','')} — KELI</title>
+<title>{e(rec.get('reference'))} — KELI</title>
 <style>body{{background:#0e1512;color:#e8f0ec;font:15px/1.6 system-ui,sans-serif;
 margin:0;padding:22px;max-width:700px}}.k{{background:#14201b;border:1px solid #22322a;
 border-radius:12px;padding:18px;margin-bottom:13px}}h1{{font-size:19px;margin:0 0 3px}}
@@ -1979,16 +1993,16 @@ background:#2fbf71;color:#04140f;text-decoration:none;font-weight:600;font-size:
 code{{font-family:ui-monospace,monospace;font-size:11px;word-break:break-all;color:#8fa89b}}
 </style></head><body>
 <div class="k"><div class="tag">RÉPUBLIQUE GABONAISE — GESTION DOCUMENTAIRE</div>
-<h1>{rec.get('reference','')}</h1><div class="tag">{rec.get('title','')}</div></div>
+<h1>{e(rec.get('reference'))}</h1><div class="tag">{e(rec.get('title'))}</div></div>
 <div class="k"><div class="tag">PIÈCE</div>
-{rec.get('filename') or 'sans fichier joint'} · version {rec.get('version',1)}
+{e(rec.get('filename')) or 'sans fichier joint'} · version {rec.get('version',1)}
 · {rec.get('size_bytes',0)} o</div>
 <div class="k"><div class="tag">INTÉGRITÉ</div><div class="v">{etat}</div>
-<code>{rec.get('sha256') or ''}</code></div>
+<code>{e(rec.get('sha256'))}</code></div>
 <div class="k"><div class="tag">CHAÎNE DE VALIDATION</div>
 <table>{vises}</table></div>
 <div class="k"><div class="tag">TÉLÉCHARGEMENT</div>
-<a class="b" href="/lien/{jeton}/fichier">Télécharger la pièce</a></div>
+<a class="b" href="/lien/{e(jeton)}/fichier">Télécharger la pièce</a></div>
 </body></html>""".encode("utf-8"), ctype="text/html; charset=utf-8")
 
     def _fichier_lien(self, jeton: str):
@@ -2072,14 +2086,14 @@ h1{{font-size:19px;color:#e2584d}}p{{color:#8fa89b}}</style></head><body>
                    ("#2fbf71" if conforme else "#e2584d"))
 
         lignes = "".join(
-            f"<tr><td>{v['role']}</td><td>{v['signer_name']}</td>"
-            f"<td>{v['at'][:16].replace('T',' ')}</td>"
-            f"<td>{v['type_visa']}</td></tr>" for v in visas) or \
+            f"<tr><td>{e(v['role'])}</td><td>{e(v['signer_name'])}</td>"
+            f"<td>{e(v['at'][:16].replace('T', ' '))}</td>"
+            f"<td>{e(v['type_visa'])}</td></tr>" for v in visas) or \
             "<tr><td colspan=4>Aucun visa.</td></tr>"
 
         html = f"""<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Vérification {record.get('reference','')}</title>
+<title>Vérification {e(record.get('reference'))}</title>
 <style>body{{background:#0e1512;color:#e8f0ec;font:15px/1.6 system-ui,sans-serif;
 margin:0;padding:22px;max-width:760px}}.k{{background:#14201b;border:1px solid #22322a;
 border-radius:12px;padding:18px;margin-bottom:14px}}h1{{font-size:19px;margin:0 0 4px}}
@@ -2088,15 +2102,15 @@ table{{width:100%;border-collapse:collapse;font-size:13px}}td,th{{text-align:lef
 padding:7px 6px;border-bottom:1px solid #22322a}}code{{font-family:ui-monospace,monospace;
 font-size:11.5px;word-break:break-all;color:#8fa89b}}</style></head><body>
 <div class="k"><div class="tag">RÉPUBLIQUE GABONAISE — GESTION DOCUMENTAIRE</div>
-<h1>{record.get('reference','')}</h1>
-<div style="color:#8fa89b">{record.get('title','')}</div></div>
+<h1>{e(record.get('reference'))}</h1>
+<div style="color:#8fa89b">{e(record.get('title'))}</div></div>
 <div class="k"><div class="tag">INTÉGRITÉ DU FICHIER</div>
 <div class="v">{etat}</div>
 <div class="tag">Empreinte consignée</div>
-<code>{record.get('sha256') or 'sans fichier joint'}</code></div>
+<code>{e(record.get('sha256')) or 'sans fichier joint'}</code></div>
 <div class="k"><div class="tag">CHAÎNE DE VALIDATION</div>
 <table><tr><th>Rôle</th><th>Nom</th><th>Date</th><th>Type</th></tr>{lignes}</table></div>
-<div class="k"><div class="tag">STATUT</div>{record.get('status','').replace('_',' ')}
+<div class="k"><div class="tag">STATUT</div>{e(record.get('status','').replace('_',' '))}
 · version {record.get('version',1)}</div>
 </body></html>"""
         return self._send(200, html.encode("utf-8"), ctype="text/html; charset=utf-8")

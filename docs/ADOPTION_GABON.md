@@ -249,7 +249,7 @@ personnalisation promise, c'est la zone 3.
 
 ### 5.2 Ce que le prototype démontre (mesuré, pas promis)
 
-Résultats de `python3 pilot/test_pilot.py` — **140 vérifications, 140 réussies** — et de
+Résultats de `python3 pilot/test_pilot.py` — **174 vérifications, 174 réussies** — et de
 `python3 pilot/test_imap.py` — **21 vérifications** :
 
 | Propriété | Mesure |
@@ -298,7 +298,13 @@ Fonctions couvertes par le prototype :
   au compte réel ;
 - **boîte aux lettres entrante** : les pièces reçues sur `contrats@` ou `comptabilite@`
   entrent et se classent d'après l'adresse, sans doublon si la relève est rejouée ;
-- **synchronisation différentielle** par curseur pour les liaisons VSAT/3G.
+- **synchronisation différentielle** par curseur pour les liaisons VSAT/3G ;
+- **lien permanent pour l'ERP** : un bouton copie une adresse stable — `Référence — URL` — que
+  le comptable colle dans le champ pièce jointe de son écriture Sage ou SAP, sans plugin ni
+  intégration. L'adresse survit au renommage et au reclassement, se révoque avec motif, ne
+  donne accès qu'aux documents publics, et sa page publique affiche la chaîne de validation,
+  l'état d'intégrité et la pièce. C'est le point où la GED cesse d'être un outil de plus pour
+  devenir une couche dans ce que les agents utilisent déjà.
 
 ### 5.3 Ce qu'il ne fait pas (et qu'il ne faut pas lui demander)
 

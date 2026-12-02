@@ -45,7 +45,10 @@ Python 3.9+ et sa bibliothèque standard suffisent (SQLite FTS5 est compilé ave
 | Annexe de visa (PDF avec paraphes) | `GET /api/records/{id}/parapheur.pdf` |
 | Bordereau à imprimer (QR de rattachement) | `GET /api/records/{id}/bordereau.pdf` |
 | Page de garde du document certifié | `GET /api/records/{id}/garde.pdf` |
-| Page publique de vérification (cible du QR) | `GET /verifier/{id}` |
+| Page publique de vérification (cible du QR) | `GET /verifier/{référence}?c={cachet}` |
+| **Lien permanent pour l'ERP** : créer, lister | `POST` `GET /api/records/{id}/liens` |
+| Révocation d'un lien (avec motif, tracée) | `POST /api/liens/{id}/revoquer` |
+| Page publique du lien, pièce téléchargeable | `GET /lien/{jeton}` · `/lien/{jeton}/fichier` |
 | **WebDAV** : lister, déposer, déplacer | `PROPFIND` `PUT` `GET` `MOVE` `MKCOL` `DELETE` |
 | Arborescence + état du dossier surveillé | `GET /api/arborescence` |
 | **Rattachement par QR** (scan entrant) | automatique à l'ingestion |
@@ -431,6 +434,119 @@ rien de plus. Pas de rendu, donc pas de risque.
 tests — `pilot/test_imap.py` vérifie le dialogue émis contre un serveur simulé (21
 contrôles). Avant mise en service, une relève réelle sur une boîte de test reste
 indispensable.
+
+## Le lien qu'on colle dans l'écriture comptable
+
+Un comptable qui saisit une facture dans Sage ou SAP a un champ « pièce
+jointe ». Il n'y déposera jamais un fichier : le champ attend une adresse.
+C'est là que la GED doit répondre — par une URL qu'on colle une fois et qui
+reste valable, sans plugin ni code.
+
+L'écran Documents porte pour cela un bouton **« 🔗 Lien pour l'ERP »** sur
+chaque fiche, visible des seuls viseurs. Un clic affiche l'adresse, un bouton
+**Copier**, et la mention de ce qu'il faut en faire.
+
+```text
+Note de service n° 118/MENI — https://ged.example.ga/lien/bP8DV_Bxz8NyiCbaABowgYp9
+```
+
+La forme « référence — adresse » se colle telle quelle dans un champ
+« libellé » d'écriture : le comptable relit la référence à côté de l'URL, et
+la pièce justificative reste identifiée même si le champ est tronqué à
+l'affichage.
+
+### Ce que garantit l'adresse
+
+**Elle survit au renommage et au reclassement.** Elle ne porte ni nom de
+fichier, ni dossier : seulement un jeton opaque. Déplacer la pièce d'un
+dossier à l'autre, corriger son intitulé, changer sa version — le lien de
+l'écriture comptable, lui, ne bouge pas. C'est la différence avec une URL
+Alfresco `nodeRef`, qui reste juste elle aussi mais suppose un serveur
+Alfresco authentifié et un identifiant que personne ne recopie à la main.
+
+**Elle est révocable.** C'est la raison pour laquelle le jeton est tiré au
+hasard et stocké **haché** (SHA-256, préfixe `lien:`), et non signé. Un jeton
+signé ne peut pas être retiré : compromis un jour, il reste valable jusqu'à
+son expiration. Ici, la révocation est immédiate — la page devient « Lien
+désactivé », le téléchargement répond 410 — et elle porte un motif, consigné
+dans l'audit du document.
+
+**Elle n'expire pas par défaut.** Une écriture comptable se conserve dix ans.
+Un lien à durée de vie courte obligerait à rouvrir le dossier en 2031 pour
+remplacer une URL morte dans l'ERP de 2026 — c'est-à-dire à faire exactement
+le travail que la GED prétend supprimer. `DUREE_DEFAUT` vaut donc `None` ;
+`DUREE_MAX` (10 ans) borne ce qu'un appelant peut demander, pas ce qui est
+accordé.
+
+**Elle n'ouvre que ce qui est public.** Un lien ouvert n'est délivré que pour
+un document `public` ; la demande sur un document interne répond 403 avec un
+message qui propose l'autre voie. Un courrier nominatif, une facture, un
+dossier du personnel n'ont pas à être lisibles par quiconque recopie une
+adresse. Pour ceux-là, `/document/{id}` reste disponible mais exige une
+session.
+
+### La page que voit le destinataire
+
+Sans session, sans compte, sur un téléphone : la référence, l'intitulé, la
+pièce et sa taille, l'état d'intégrité **CONFORME** ou **ALTÉRÉ** (l'empreinte
+est recalculée à chaque consultation), la chaîne de validation avec les noms
+et les dates, et un bouton de téléchargement. Un aperçu est versionné dans
+`docs/apercu-lien-erp.html`.
+
+Elle n'expose **ni le correspondant, ni le corps du document, ni aucun nom
+d'agent** : un contrôle le vérifie. Le nom du signataire, lui, est affiché :
+c'est la donnée d'un acte, pas une donnée personnelle de la personne qui le
+consulte.
+
+Tout ce qui est inséré dans cette page est échappé (`e()`), page de
+vérification comprise. Un titre saisi par un rédacteur finit chez le comptable
+sans authentification : sans échappement, un titre bien choisi exécuterait du
+script dans son navigateur. Le banc dépose un titre piégé et vérifie qu'il
+ressort inerte.
+
+### Le trou que ce travail a fermé
+
+La page de vérification imprimée sur les bordereaux était atteignable par
+`/verifier/1`, `/verifier/2`, `/verifier/3`… Trente requêtes suffisaient à
+recenser un service entier, avec pour chacun la référence, l'intitulé, les
+visas et le bouton de téléchargement. L'adresse porte désormais la référence
+et un **cachet** de huit caractères (`HMAC-SHA256` tronqué, clé tirée une fois
+par base et conservée dans la table `secrets` — donc sauvegardée avec les
+fichiers) :
+
+```text
+https://ged.example.ga/verifier/0432%2F2026%2FSGG?c=ig7g5w73
+```
+
+Sans cachet, avec un cachet faux, ou avec le cachet d'une autre référence :
+404. L'identifiant seul n'ouvre plus rien.
+
+La clé est dans la base, non dans le code : restaurer une sauvegarde suffit à
+préserver les liens et les bordereaux déjà distribués. Si la clé est perdue,
+les anciens cachets cessent d'être vérifiables — mais rien n'est divulgué.
+
+### L'adresse reste courte
+
+Le cachet porte sur une **référence courte** : `reference_courte()` extrait
+le numéro officiel de l'intitulé (`Courrier arrivé n° 0432/2026/SGG` →
+`0432/2026/SGG`), que `find_by_reference()` retrouve ensuite. Sans cela,
+l'adresse d'un courrier enregistré sous son objet mesurait 74 caractères et
+finissait tronquée dans le PDF, donc invérifiable.
+
+### Ce que le lien ne fait pas
+
+**Il ne donne pas accès au dossier**, seulement à la pièce : pas de parcours
+de l'arborescence depuis un lien ouvert.
+
+**Il ne remplace pas une pièce jointe pour un document interne.** Si la pièce
+est confidentielle, la voie est `/document/{id}` — une session, pas une
+adresse publique. Un lien permanent sur un document confidentiel serait une
+prise de risque, pas un service.
+
+**Il ne sert pas à partager temporairement.** Pas d'expiration, donc pas de
+« lien qui se ferme tout seul » : pour cela, c'est le circuit de validation
+qui compte, pas l'adresse. La révocation manuelle est le seul retrait, et
+c'est suffisant puisque chaque consultation est consignée dans l'audit.
 
 ## Choix de conception, assumés
 

@@ -978,6 +978,25 @@ def _corps(port, db, tmp, proc):
         st, page, _, _ = http(port, addr, session="")
         check("rétabli, il repasse CONFORME", "CONFORME".encode() in page)
 
+        print("\n=== LA PAGE PUBLIQUE N'EXÉCUTE RIEN DE CE QU'ELLE AFFICHE ===")
+        # un titre piégé, déposé par un rédacteur, ne doit pas devenir du code
+        # chez le comptable qui ouvre le lien
+        piege = '<script>alert("x")</script><img src=x onerror=alert(1)>'
+        st, body, _, _ = http(port, "/api/records", "POST",
+                              json.dumps({"title": piege, "classification": "public"}).encode(),
+                              {"Content-Type": "application/json"},
+                              session=SESSIONS["marie"])
+        rid_piege = json.loads(body)["id"]
+        st, body, _, _ = http(port, f"/api/records/{rid_piege}/liens", "POST",
+                              json.dumps({}).encode(),
+                              {"Content-Type": "application/json"},
+                              session=SESSIONS["marie"])
+        jeton_piege = json.loads(body)["jeton"]
+        st, page, _, _ = http(port, "/lien/" + jeton_piege, session="")
+        check("un titre piégé est échappé sur la page du lien",
+              b"<script>" not in page and b"<img src=x" not in page
+              and b"&lt;script&gt;" in page, f"HTTP {st}")
+
         print("\n=== RÉSOLUTION DE RÉFÉRENCE (pas de doublon au scan) ===")
         with keli.connect(db) as c:
             cas = [("118/MENI", 2), ("007/ANINF/2026", 3), ("31/PR", 4),

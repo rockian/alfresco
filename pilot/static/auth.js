@@ -108,4 +108,8 @@ function appliquerDroits(u) {
   masquer('.tab[data-tab="parapheur"]', 2);  // viser
   masquer('.tab[data-tab="tableau"]', 1);
   masquer('#tab-taxonomie', 3);              // administrer la taxonomie
+  // le rôle est retenu pour les gestes qui n'ont pas d'onglet à masquer,
+  // comme la création d'un lien permanent depuis une carte de document
+  window.KELI_ROLE = u.role;
+  window.KELI_NIVEAU = niveau;
 }
