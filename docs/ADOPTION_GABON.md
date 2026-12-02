@@ -249,7 +249,7 @@ personnalisation promise, c'est la zone 3.
 
 ### 5.2 Ce que le prototype démontre (mesuré, pas promis)
 
-Résultats de `python3 pilot/test_pilot.py` — **238 vérifications, 238 réussies** — et de
+Résultats de `python3 pilot/test_pilot.py` — **246 vérifications, 246 réussies** — et de
 `python3 pilot/test_imap.py` — **21 vérifications** :
 
 | Propriété | Mesure |
@@ -281,6 +281,9 @@ Fonctions couvertes par le prototype :
 - **taxonomie réglée par l'administration**, en français : *Courrier Arrivée*, *Courrier
   Départ*, *Pièces Comptables*, *Marchés & Contrats*, *Ressources Humaines*, avec création,
   renommage et désactivation des types sans toucher au code ;
+- **file de reprise** des accusés : un relais tombé ne perd pas l'accusé. Reprise à délais
+  croissants (5 min, 1 h, 6 h, 24 h), puis abandon consigné. Le réglage du relais débloque
+  la file immédiatement — le cas de la mise en service, où rien n'est encore configuré ;
 - **accusé de réception envoyé** à l'expéditeur, avec la référence, en texte brut — et les
   garde-fous qui empêchent la boucle avec un répondeur (RFC 3834, adresses de service,
   interrupteur d'administration, un seul accusé par message). La trace est sur la fiche :
@@ -336,8 +339,6 @@ La crédibilité d'un cahier des charges tient à ce qu'il exclut :
 - pas de **records management certifié** type DoD 5015.2 (le module AGS d'Alfresco reste
   supérieur — s'il est réellement exigé, il faut l'acheter) ;
 - pas de **fédération** avec les systèmes existants en un clic ;
-- **pas de file de reprise persistante** pour les accusés : un envoi en échec est consigné
-  avec son motif, visible sur la fiche, mais il faut le geste d'un agent pour le renvoyer ;
 - pas de **signature DKIM** : elle relève du relais, et sans les enregistrements SPF/DKIM
   du domaine, les accusés finissent en indésirables ;
 - pas de **relève des messages déjà lus** : un courriel ouvert dans le logiciel de

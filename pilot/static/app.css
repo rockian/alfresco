@@ -57,6 +57,7 @@ label input,label select,label textarea{margin-top:5px;color:var(--ink)}
 /* La trace de l'accusé, sur la fiche. Verte quand il est parti, ambre quand
    il a été retenu (c'est normal pour un automate), rouge quand le relais a
    échoué — là, il y a quelque chose à réparer. */
+.case{display:flex;align-items:center;gap:8px;font-size:13px}
 .accuses{margin-top:10px;display:flex;flex-direction:column;gap:4px}
 .accuse{font-size:11px;font-family:var(--mono);padding:4px 8px;border-radius:7px;
   border:1px solid var(--line);color:var(--muted)}
@@ -151,15 +152,15 @@ footer{text-align:center;color:var(--muted);font-size:11.5px;padding:18px 12px 2
   justify-content:center;border-radius:50%;background:var(--bg);
   border:1px solid var(--line);color:var(--muted)}
 .chaine .etape.fait{color:var(--acc2);border-color:#2a4437}
-.chaine .etape.fait i{background:var(--acc);border-color:var(--acc);color:#06120c}
+.chaine .etape.fait i,.chaine .etape.courant i{background:var(--acc);
+  border-color:var(--acc);color:#06120c}
 .chaine .etape.courant{color:var(--acc);border-color:var(--acc);
   background:rgba(47,191,113,.10);font-weight:600}
-.chaine .etape.courant i{background:var(--acc);border-color:var(--acc);
-  color:#06120c;animation:pouls 1.8s ease-in-out infinite}
+.chaine .etape.courant i{animation:pouls 1.8s ease-in-out infinite}
 .chaine .etape.a_venir{opacity:.55}
-.chaine .etape.hors{color:var(--danger, #e2584d);border-color:#5a2a26;opacity:.9}
 .chaine .fleche{color:#33483d;font-size:10px}
 .chaine.rejete .etape.hors i{background:#e2584d;border-color:#e2584d;color:#1a0b09}
+.chaine .etape.hors{color:var(--dang);border-color:#5a2a26;opacity:.9}
 .chaine .attente{width:100%;margin-top:5px;color:var(--muted);font-size:10.5px;
   font-style:italic}
 @keyframes pouls{0%,100%{opacity:1}50%{opacity:.55}}

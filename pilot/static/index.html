@@ -216,7 +216,7 @@
       </p>
       <div id="courrier-etat" class="etat-courrier"><span class="pastille"></span>
         <span id="courrier-texte">État inconnu…</span></div>
-      <div class="actions" style="margin-top:12px">
+      <div class="actions">
         <button id="courrier-refresh" type="button">Actualiser</button>
       </div>
     </div>
@@ -244,13 +244,17 @@
       </p>
       <div id="accuse-etat" class="etat-courrier"><span class="pastille"></span>
         <span id="accuse-texte">État inconnu…</span></div>
-      <div class="actions" style="margin-top:12px">
-        <label style="display:flex;align-items:center;gap:8px;font-size:13px">
+      <div class="actions">
+        <label class="case">
           <input type="checkbox" id="accuse-switch"> Envoyer les accusés
         </label>
         <button id="accuse-refresh" type="button">Actualiser</button>
       </div>
-      <div id="accuse-comptes" class="hint" style="margin-top:8px"></div>
+      <div id="accuse-comptes" class="hint"></div>
+      <div id="accuse-file" class="hint"></div>
+      <div class="actions">
+        <button id="accuse-reprendre" type="button" hidden>Reprendre la file maintenant</button>
+      </div>
       <p class="msg" id="accuse-msg" role="status"></p>
     </div>
 

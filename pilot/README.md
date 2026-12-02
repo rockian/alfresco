@@ -734,7 +734,8 @@ tard qu'il soit resté dans une file. Le prototype composait le message et ne l'
 | expéditeur `no-reply@`, `postmaster@`, `bounce` | **retenu**, motif consigné |
 | message marqué `Auto-Submitted` / `Precedence: bulk` | **retenu** (c'est un répondeur ou une liste) |
 | interrupteur d'administration coupé | **retenu**, motif consigné |
-| relais injoignable, mot de passe refusé | **échec**, motif consigné, visible sur la fiche |
+| relais injoignable, mot de passe refusé | **échec** puis **reprise automatique** (5 min → 1 h → 6 h → 24 h) |
+| adresse invalide, domaine réservé | **échec définitif**, pas de reprise inutile |
 
 ### Les garde-fous, et pourquoi ils ne sont pas optionnels
 
@@ -771,6 +772,38 @@ plutôt que de continuer en clair. Un port 465 bascule en TLS direct. Un certifi
 est un échec, pas un avertissement. `KELI_SMTP_SECURITE=clair` existe pour un relais de test
 sur la boucle locale, et pour lui seul.
 
+### La file de reprise : un échec n'est pas une impasse
+
+Un relais tombe, un mot de passe change, une liaison 4G saute pendant l'envoi. Sans file, ces
+accusés seraient perdus — et c'est précisément le moment où l'expéditeur appelle.
+
+Le travailleur (`_boucle_reprise`) balaie la file chaque minute. Les délais sont **croissants** :
+
+| Tentative | Délai après l'échec |
+|---|---|
+| 1 | 5 minutes |
+| 2 | 1 heure |
+| 3 | 6 heures |
+| 4 | 24 heures |
+| au-delà | abandonné, consigné (`accuse_abandonne`) |
+
+Croissants parce qu'un relais en panne ne se répare pas en martelant : c'est ainsi qu'on se fait
+classer en indésirable. Quatre tentatives parce qu'un incident d'un quart d'heure ne doit pas
+coûter un accusé.
+
+**Tout n'est pas repris.** Une adresse invalide, un domaine réservé, un relais qui n'annonce pas
+STARTTLS : ce qui ne peut pas guérir n'est pas retenté. Une requête vers un destinataire qui
+n'existe pas, répétée cinq fois, abîme la réputation du domaine pour rien.
+
+**Le réglage du relais débloque la file.** L'administrateur qui configure son relais ne doit pas
+attendre 24 heures : les accusés en attente passent à « dû maintenant » et partent à la passe
+suivante. C'est le cas d'usage principal — on installe, on n'a pas encore de relais, les accusés
+s'accumulent, on le règle, tout part.
+
+**À la main aussi.** `POST /api/accuses/reprendre` (tout) et
+`POST /api/accuses/{message-id}/renvoyer` (un seul), réservés à l'administration. Le second est
+le geste de l'agent qui vient de corriger une adresse.
+
 ### Ce que l'écran dit à l'agent
 
 Chaque fiche porte la trace : « accusé envoyé · direction@ogooue.ga · 2 déc. 14:27 », ou
@@ -799,10 +832,9 @@ le doublon que l'idempotence évite.
 
 Gestion de versions fine, coffre de signatures qualifiées, OCR de **documents manuscrits**
 (Tesseract ne sait pas lire une écriture), records management certifié DoD 5015.2,
-fédération avec des systèmes tiers. Côté courrier : **file de reprise persistante** (un
-accusé en échec est consigné, pas remis en file tout seul), signature DKIM (elle relève du
-relais), relève des messages déjà lus, rendu HTML. Voir la section 5.3 du document principal
-pour la liste complète et les raisons.
+fédération avec des systèmes tiers. Côté courrier : signature DKIM (elle relève du relais),
+relève des messages déjà lus, rendu HTML. Voir la section 5.3 du document principal pour la
+liste complète et les raisons.
 
 ## Passer en production
 

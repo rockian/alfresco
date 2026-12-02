@@ -459,6 +459,17 @@ async function loadAccuses() {
                    desactive: 'coupés', non_tente: 'non tentés' };
     $('#accuse-comptes').textContent = Object.keys(noms).filter((k) => c[k])
       .map((k) => c[k] + ' ' + noms[k]).join(' · ') || 'Aucun courriel traité.';
+    // La file : ce qui attend un relais ou une reprise. Un échec n'est pas
+    // une impasse, mais il faut le dire et donner le moyen d'agir.
+    const f = d.file || {}, b = $('#accuse-reprendre');
+    $('#accuse-file').textContent = f.en_echec
+      ? f.en_echec + ' en échec · ' + (f.dues ? f.dues + ' à reprendre'
+          : 'reprise programmée') + ' · ' + f.max_essais + ' essais (' +
+        (f.delais_minutes || []).join('/', ) + ' min)' : '';
+    // Le bouton reste proposé dès qu'il y a un échec, même si l'échéance
+    // n'est pas encore due : l'administrateur qui vient de régler un relais
+    // veut pouvoir vérifier tout de suite, sans attendre cinq minutes.
+    b.hidden = !f.en_echec;
   } catch (e) {
     // 403 : la carte reste cachée ; l'agent n'a pas à voir un réglage
     if (!/403|refus/i.test(e.message)) {
@@ -469,6 +480,20 @@ async function loadAccuses() {
 }
 
 $('#accuse-refresh').addEventListener('click', loadAccuses);
+$('#accuse-reprendre').addEventListener('click', async () => {
+  const msg = $('#accuse-msg');
+  msg.className = 'msg';
+  msg.textContent = 'Reprise en cours…';
+  try {
+    const r = await api('/api/accuses/reprendre', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    msg.textContent = r.envoyes + ' envoyé(s) · ' + r.encore_en_echec + ' encore en échec' +
+      (r.abandonnes ? ' · ' + r.abandonnes + ' abandonné(s)' : '');
+    loadAccuses();
+  } catch (e) { msg.className = 'msg err'; msg.textContent = e.message; }
+});
 $('#accuse-switch').addEventListener('change', async (ev) => {
   const msg = $('#accuse-msg');
   msg.className = 'msg';

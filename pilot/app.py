@@ -34,7 +34,7 @@ import sys
 import threading
 import time
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
@@ -147,7 +147,13 @@ CREATE TABLE IF NOT EXISTS courriels (
     -- « desactive » (interrupteur). NULL = pas encore tenté.
     accuse_etat     TEXT,
     accuse_le       TEXT,
-    accuse_motif    TEXT
+    accuse_motif    TEXT,
+    -- file de reprise : un échec de relais n'est pas définitif. On retente
+    -- selon un délai croissant, un nombre de fois borné, puis on renonce et
+    -- on le dit — un accusé qui tourne en boucle est du bruit, pas du service.
+    accuse_essais   INTEGER NOT NULL DEFAULT 0,
+    accuse_prochain TEXT,
+    accuse_derniere_tentative TEXT
 );
 
 -- Un courriel peut produire plusieurs documents (une pièce = un dossier), et
@@ -296,6 +302,17 @@ def init_db(db_path: str) -> None:
             conn.execute("ALTER TABLE courriels ADD COLUMN accuse_motif TEXT")
             conn.commit()
             print("[keli] migration : trace des accusés de réception ajoutée")
+        # migration : file de reprise des accusés
+        ccols = {r["name"] for r in conn.execute("PRAGMA table_info(courriels)")}
+        if "accuse_essais" not in ccols:
+            conn.execute("ALTER TABLE courriels ADD COLUMN accuse_essais "
+                         "INTEGER NOT NULL DEFAULT 0")
+            conn.execute("ALTER TABLE courriels ADD COLUMN accuse_prochain TEXT")
+            conn.execute("ALTER TABLE courriels ADD COLUMN accuse_derniere_tentative TEXT")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_courriels_reprise "
+                         "ON courriels(accuse_etat, accuse_prochain)")
+            conn.commit()
+            print("[keli] migration : file de reprise des accusés ajoutée")
         # migration : rattraper la liaison courriel ↔ documents sur les bases
         # existantes, à partir du JSON déjà stocké (idempotent)
         deja = conn.execute("SELECT COUNT(*) n FROM courriel_documents").fetchone()["n"]
@@ -1031,8 +1048,121 @@ def _noter_accuse(conn: sqlite3.Connection, identifiant: str, etat: str,
     conn.commit()
 
 
+# Le plan de reprise. 5 min, 1 h, 6 h, puis une fois par jour : on ne martèle
+# pas un relais en panne (c'est ainsi qu'on se fait bloquer), et on ne
+# renonce pas au bout d'un incident d'un quart d'heure.
+REPRISE_DELAI_MIN = [5, 60, 360, 1440]
+REPRISE_MAX_ESSAIS = len(REPRISE_DELAI_MIN)     # 4 tentatives après l'échec initial
+
+
+def _dans(minutes: int) -> str:
+    return (datetime.now(timezone.utc) + timedelta(minutes=minutes)).replace(
+        microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def planifier_reprise(conn: sqlite3.Connection, identifiant: str,
+                      motif: str) -> dict:
+    """Un échec passager est remis en file ; un échec définitif, non.
+
+    La distinction n'est pas cosmétique : réessayer toutes les 5 minutes
+    d'écrire à une adresse qui n'existe pas fatigue le relais, et un relais
+    qui reçoit trop de rejets classe l'expéditeur en indésirable. On ne
+    retente donc que ce qui peut guérir : relais muet, réseau coupé, mot de
+    passe changé. Une adresse invalide ne guérira pas.
+    """
+    ligne = conn.execute("SELECT accuse_essais, accuse_motif FROM courriels "
+                         "WHERE message_id=?", (identifiant,)).fetchone()
+    essais = int((ligne["accuse_essais"] if ligne else 0) or 0) + 1
+    # un refus d'adresse ou un robot ne se répare pas : inutile d'insister
+    définitif = any(m in (motif or "").lower() for m in (
+        "adresse", "domaine", "destinataire rejeté", "expéditeur rejeté",
+        "n'annonce pas starttls", "n'accepte pas starttls",
+        "compte d'expédition refusé"))
+    if définitif or essais > REPRISE_MAX_ESSAIS:
+        conn.execute("UPDATE courriels SET accuse_essais=?, accuse_prochain=NULL, "
+                     "accuse_derniere_tentative=? WHERE message_id=?",
+                     (essais, now_iso(), identifiant))
+        conn.commit()
+        return {"reprise": False, "essais": essais,
+                "motif": "échec définitif" if définitif else "tentatives épuisées"}
+    # essais=1 (premier échec constaté) → 5 min ; essais=2 → 1 h ; etc.
+    delai = REPRISE_DELAI_MIN[min(essais - 1, len(REPRISE_DELAI_MIN) - 1)]
+    conn.execute("UPDATE courriels SET accuse_essais=?, accuse_prochain=?, "
+                 "accuse_derniere_tentative=? WHERE message_id=?",
+                 (essais, _dans(delai), now_iso(), identifiant))
+    conn.commit()
+    return {"reprise": True, "essais": essais, "dans_minutes": delai}
+
+
+def reprendre_accuses(conn: sqlite3.Connection, limite: int = 10,
+                      acteur: str = "file-accuses") -> dict:
+    """Remet en envoi les accusés dont l'heure est venue. Renvoie le bilan.
+
+    Appelée par le travailleur, jamais par l'écran : elle ouvre des sessions
+    SMTP, qui peuvent prendre vingt secondes chacune. Une requête HTTP ne
+    doit pas attendre ça.
+    """
+    maintenant = now_iso()
+    bilan = {"en_attente": 0, "envoyes": 0, "encore_en_echec": 0,
+             "abandonnes": 0, "details": []}
+    # `accuse_prochain IS NULL` est inclus : un échec survenu avant la mise
+    # en place de la file (ou dont l'échéance s'est perdue) ne doit pas
+    # dormir indéfiniment. On le reprend, le planificateur le remettra au
+    # propre ou l'abandonnera.
+    lignes = conn.execute(
+        """SELECT message_id, expediteur, sujet, accuse_essais, documents
+           FROM courriels
+           WHERE accuse_etat = 'echec'
+             AND (accuse_prochain IS NULL OR accuse_prochain <= ?)
+           ORDER BY coalesce(accuse_prochain, '') LIMIT ?""",
+        (maintenant, limite)).fetchall()
+    for ligne in lignes:
+        bilan["en_attente"] += 1
+        message = {"expediteur": ligne["expediteur"], "sujet": ligne["sujet"],
+                   "message_id": ligne["message_id"], "entetes": {}}
+        # les références sont dans le JSON des documents : on les relit pour
+        # que l'accusé retardé cite les mêmes références que s'il était parti
+        try:
+            refs = [d.get("reference") for d in json.loads(ligne["documents"] or "[]")
+                    if d.get("reference")]
+        except (ValueError, TypeError):
+            refs = []
+        resultat = envoyer_accuse(conn, message, ligne["message_id"], refs,
+                                  reprise=True)
+        if resultat["etat"] == "envoye":
+            bilan["envoyes"] += 1
+        else:
+            suite = planifier_reprise(conn, ligne["message_id"],
+                                      resultat.get("motif") or "échec")
+            if suite.get("reprise"):
+                bilan["encore_en_echec"] += 1
+            else:
+                bilan["abandonnes"] += 1
+                audit(conn, None, "accuse_abandonne", acteur,
+                      f"{ligne['expediteur']} — {suite.get('motif')} après "
+                      f"{suite.get('essais')} tentative(s)")
+                conn.commit()
+        bilan["details"].append({"message_id": ligne["message_id"],
+                                 "etat": resultat["etat"]})
+    return bilan
+
+
+def etat_reprise(conn: sqlite3.Connection) -> dict:
+    """Ce que la file attend, pour l'écran d'administration."""
+    lignes = conn.execute(
+        """SELECT COUNT(*) n,
+                  SUM(CASE WHEN accuse_prochain IS NULL OR accuse_prochain <= ?
+                           THEN 1 ELSE 0 END) dues
+           FROM courriels WHERE accuse_etat = 'echec'""",
+        (now_iso(),)).fetchone()
+    return {"en_echec": lignes["n"] or 0, "dues": lignes["dues"] or 0,
+            "max_essais": REPRISE_MAX_ESSAIS,
+            "delais_minutes": REPRISE_DELAI_MIN}
+
+
 def envoyer_accuse(conn: sqlite3.Connection, message: dict, identifiant: str,
-                   references: list[str], cfg: dict | None = None) -> dict:
+                   references: list[str], cfg: dict | None = None,
+                   reprise: bool = False) -> dict:
     """Décide, envoie, consigne. Renvoie {etat, destinataire, motif}.
 
     Cet envoi n'est jamais bloquant pour le dépôt : un relais lent ne doit
@@ -1079,8 +1209,17 @@ def envoyer_accuse(conn: sqlite3.Connection, message: dict, identifiant: str,
                       cfg.get("message") or "relais non configuré")
         audit(conn, None, "accuse_non_envoye", "boite-arrivee",
               f"{dest} — {cfg.get('message') or 'relais non configuré'}")
-        return {"etat": "echec", "destinataire": dest,
-                "motif": cfg.get("message") or "relais non configuré"}
+        motif_cfg = cfg.get("message") or "relais non configuré"
+        # Le relais absent est justement ce qui se répare : l'administrateur
+        # le règle, et les accusés en souffrance doivent repartir sans qu'on
+        # les renvoie un par un. On garde donc la pièce en file, avec un
+        # délai long pour ne pas balayer une file inutilement toutes les 5 min.
+        if not reprise:
+            conn.execute("UPDATE courriels SET accuse_essais=0, accuse_prochain=? "
+                         "WHERE message_id=?", (_dans(1440), identifiant))
+            conn.commit()
+        return {"etat": "echec", "destinataire": dest, "motif": motif_cfg,
+                "reprise": True}
 
     # 6) envoi
     sujet = message.get("sujet") or mailbox.objet_document(message)
@@ -1105,7 +1244,13 @@ def envoyer_accuse(conn: sqlite3.Connection, message: dict, identifiant: str,
     _noter_accuse(conn, identifiant, "echec", motif_echec)
     audit(conn, None, "accuse_non_envoye", "boite-arrivee",
           f"{dest} — {motif_echec}"[:240])
-    return {"etat": "echec", "destinataire": dest, "motif": motif_echec}
+    # Un relais muet n'est pas une adresse fausse : on remet en file. La
+    # reprise elle-même est décidée par le planificateur, jamais ici, pour
+    # qu'un échec définitif ne consomme pas quatre tentatives inutiles.
+    suite = {} if reprise else planifier_reprise(conn, identifiant, motif_echec)
+    return {"etat": "echec", "destinataire": dest, "motif": motif_echec,
+            "reprise": suite.get("reprise"), "essais": suite.get("essais"),
+            "prochain": suite.get("dans_minutes")}
 
 
 def accuses_du_document(conn: sqlite3.Connection, record_id: int) -> list[dict]:
@@ -1476,8 +1621,9 @@ class Handler(BaseHTTPRequestHandler):
                         "SELECT coalesce(accuse_etat,'non_tente') AS etat, "
                         "COUNT(*) n FROM courriels GROUP BY 1")}
                     relais = smtp_out.etat(smtp_out.config(conn))
+                    file_reprise = etat_reprise(conn)
                 return self._json(200, {"relais": relais, "actif": actif,
-                                        "comptes": compte})
+                                        "comptes": compte, "file": file_reprise})
             if path == "/api/sessions":
                 if self._require("administrer") is None:
                     return
@@ -1703,6 +1849,26 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path, qs = parsed.path, parse_qs(parsed.query)
         try:
+            # Balayer la file maintenant, plutôt que d'attendre le tour du
+            # travailleur. Réservé à l'administration : c'est une opération
+            # d'exploitation, et elle ouvre des sessions SMTP.
+            if path == "/api/accuses/reprendre":
+                user = self._require("administrer")
+                if user is None:
+                    return
+                with connect(self.db_path) as conn:
+                    # on force l'échéance : « essaie maintenant » est un
+                    # geste explicite, il ne doit pas rester sans effet
+                    conn.execute("UPDATE courriels SET accuse_prochain=? "
+                                 "WHERE accuse_etat='echec'", (now_iso(),))
+                    conn.commit()
+                    bilan = reprendre_accuses(conn, limite=20, acteur=user["username"])
+                    audit(conn, None, "accuse_reprise_manuelle", user["username"],
+                          f"{bilan['envoyes']} envoyé(s), {bilan['encore_en_echec']} "
+                          f"en échec, {bilan['abandonnes']} abandonné(s)")
+                    conn.commit()
+                    file_reprise = etat_reprise(conn)
+                return self._json(200, {**bilan, "file": file_reprise})
             # réglage du relais depuis l'écran : un service en production
             # n'attend pas un redémarrage pour recevoir son relais
             if path == "/api/accuses/relais":
@@ -1711,6 +1877,18 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 corps = self._json_body()
                 with connect(self.db_path) as conn:
+                    # Un hôte vide est un ordre : « désactive le relais ». Le
+                    # distinguer d'un champ absent (None) est ce qui permet de
+                    # couper un relais sans redémarrer ni laisser un relais
+                    # mort continuer à recevoir les tentatives.
+                    if "hote" in corps and not (corps.get("hote") or "").strip():
+                        smtp_out.enregistrer_reglages(conn, hote="", port=None,
+                                                      securite=None)
+                        audit(conn, None, "smtp_reglage", user["username"],
+                              "relais désactivé")
+                        conn.commit()
+                        return self._json(200, {"relais": smtp_out.etat(
+                            smtp_out.config(conn))})
                     smtp_out.enregistrer_reglages(
                         conn,
                         hote=(corps.get("hote") or "").strip() or None,
@@ -1721,9 +1899,54 @@ class Handler(BaseHTTPRequestHandler):
                         expediteur=(corps.get("expediteur") or "").strip() or None)
                     audit(conn, None, "smtp_reglage", user["username"],
                           f"{corps.get('hote')}:{corps.get('port')}")
+                    # Configurer le relais, c'est débloquer la file : les
+                    # accusés qui attendaient « relais non configuré » n'ont
+                    # plus de raison d'attendre. Sans ça, l'administrateur
+                    # réglerait le relais et rien ne partirait avant 24 h.
+                    if corps.get("hote"):
+                        debloques = conn.execute(
+                            "UPDATE courriels SET accuse_prochain=? "
+                            "WHERE accuse_etat='echec'", (now_iso(),)).rowcount
+                        if debloques:
+                            audit(conn, None, "accuse_file_debloquee",
+                                  user["username"],
+                                  f"{debloques} accusé(s) remis en envoi par le "
+                                  f"réglage du relais")
                     conn.commit()
                     etat = smtp_out.etat(smtp_out.config(conn))
                 return self._json(200, {"relais": etat})
+            # un Message-ID contient < > @ : on accepte tout le reste de la
+            # route plutôt qu'une classe de caractères qui le tronquerait
+            m = re.fullmatch(r"/api/accuses/(.+)/renvoyer", path)
+            if m:
+                user = self._require("administrer")
+                if user is None:
+                    return
+                mid = unquote(m.group(1))
+                with connect(self.db_path) as conn:
+                    ligne = conn.execute(
+                        "SELECT * FROM courriels WHERE message_id=?", (mid,)).fetchone()
+                    if ligne is None:
+                        return self._err(404, "courriel inconnu")
+                    # renvoyer, c'est repartir à zéro : les tentatives
+                    # précédentes ne doivent pas bloquer un geste explicite
+                    conn.execute("UPDATE courriels SET accuse_essais=0, "
+                                 "accuse_prochain=NULL WHERE message_id=?", (mid,))
+                    conn.commit()
+                    message = {"expediteur": ligne["expediteur"],
+                               "sujet": ligne["sujet"], "message_id": mid,
+                               "entetes": {}}
+                    try:
+                        refs = [d.get("reference") for d in
+                                json.loads(ligne["documents"] or "[]")
+                                if d.get("reference")]
+                    except (ValueError, TypeError):
+                        refs = []
+                    resultat = envoyer_accuse(conn, message, mid, refs)
+                    audit(conn, None, "accuse_renvoye_manuel", user["username"],
+                          f"{ligne['expediteur']} — {resultat['etat']}")
+                    conn.commit()
+                return self._json(200, resultat)
             # interrupteur d'administration : l'envoi des accusés est actif
             # par défaut, il peut être coupé sans arrêter le service
             if path == "/api/accuses/reglage":
@@ -2758,6 +2981,7 @@ def seed_users(db_path: str, demo: bool) -> None:
 
 
 TRAVAILLEUR_OCR = None
+TRAVAILLEUR_ACCUSES = None
 
 
 def _boucle_ocr(db_path: str, intervalle: float = 60.0) -> None:
@@ -2778,6 +3002,26 @@ def _boucle_ocr(db_path: str, intervalle: float = 60.0) -> None:
                       f"{bilan['lus']} enrichie(s) ({voies})")
         except Exception as exc:      # un incident ne doit pas tuer le fil
             print(f"[ocr] incident ignoré : {type(exc).__name__}: {exc}")
+        time.sleep(intervalle)
+
+
+def _boucle_reprise(db_path: str, intervalle: float = 60.0) -> None:
+    """Le travailleur de la file d'accusés : envoie ce qui est dû, dors.
+
+    Il tourne même quand aucun relais n'est réglé : c'est ainsi qu'une
+    file constituée pendant une panne repart d'elle-même une fois le
+    relais revenu, sans qu'on aille la relancer à la main.
+    """
+    while True:
+        try:
+            with connect(db_path) as conn:
+                bilan = reprendre_accuses(conn, limite=10)
+            if bilan["envoyes"] or bilan["abandonnes"]:
+                print(f"[accuses] {bilan['envoyes']} envoyé(s), "
+                      f"{bilan['encore_en_echec']} encore en échec, "
+                      f"{bilan['abandonnes']} abandonné(s)")
+        except Exception as exc:      # un incident ne doit pas tuer le fil
+            print(f"[accuses] incident ignoré : {type(exc).__name__}: {exc}")
         time.sleep(intervalle)
 
 
@@ -2871,6 +3115,15 @@ def main() -> None:
             target=_boucle_ocr, args=(args.db,), daemon=True,
             name="ocr").start()
         print(f"[keli] travailleur OCR en tâche de fond ({ocr.langues()})")
+
+    # file de reprise des accusés : elle tourne même sans relais, pour que
+    # le réglage du relais suffise à débloquer ce qui attendait
+    global TRAVAILLEUR_ACCUSES
+    if os.environ.get("KELI_ACCUSES_AUTO", "1") != "0":
+        TRAVAILLEUR_ACCUSES = threading.Thread(
+            target=_boucle_reprise, args=(args.db,), daemon=True,
+            name="accuses").start()
+        print("[keli] file de reprise des accusés en tâche de fond")
 
     # boîte aux lettres : le courrier entre dans le circuit sans qu'on l'y pousse
     global BOITE
