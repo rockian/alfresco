@@ -436,6 +436,41 @@ tests — `pilot/test_imap.py` vérifie le dialogue émis contre un serveur simu
 contrôles). Avant mise en service, une relève réelle sur une boîte de test reste
 indispensable.
 
+## Où en est ce dossier ? Le circuit, dessiné
+
+Une étiquette « Visé » ne dit pas grand-chose à qui reprend un dossier : visé,
+et puis ? Combien d'étapes restent, qui bloque, que se passe-t-il si je clique ?
+Chaque fiche porte donc le circuit en entier, cinq pastilles toujours dans le
+même ordre :
+
+```text
+✓ Reçu   →   ✓ En traitement   →   ● Visé   →   4 Signé   →   5 Archivé
+en attente de « signe »
+```
+
+- **gris** — reste à faire, numéroté : on voit combien il en reste ;
+- **vert plein** — fait ;
+- **vert cerclé et cerclé d'un halo** — l'étape en cours, celle sur laquelle un
+  geste est attendu ;
+- **rouge** — rejeté, et dans ce cas le fil s'arrête à une seule croix : répéter
+  ✗ sur les quatre étapes restantes ferait croire à quatre échecs là où il n'y a
+  qu'une décision.
+
+Sous le fil, une phrase dit ce qu'on attend, en clair : *en attente de
+« signe »*, *circuit terminé*. Le fil est aussi présent dans le parapheur : la
+pièce qu'un agent doit viser montre où elle en est.
+
+L'état vient du serveur (`etape_chaine()`), jamais du client : l'interface ne
+recalcule pas une règle de gestion et ne peut pas afficher une progression que
+le circuit refuserait. Un document rejeté sort de la chaîne au lieu d'y être
+affiché comme une étape.
+
+Aperçu des cinq états : `docs/apercu-chaine.html`.
+
+Sur téléphone, les flèches disparaissent et les pastilles rétrécissent : cinq
+étapes ne tiennent pas sur 360 px autrement. Le sens de lecture reste, parce
+qu'il est donné par l'ordre, pas par la flèche.
+
 ## Le lien qu'on colle dans l'écriture comptable
 
 Un comptable qui saisit une facture dans Sage ou SAP a un champ « pièce

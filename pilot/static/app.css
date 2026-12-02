@@ -113,3 +113,33 @@ footer{text-align:center;color:var(--muted);font-size:11.5px;padding:18px 12px 2
   list-style:none}
 .journal-lien li{font-family:var(--mono);font-size:11px;padding:2px 0;
   border-bottom:1px solid var(--line)}
+
+/* ── Le circuit de validation, dessiné ───────────────────────── */
+.chaine{display:flex;align-items:center;gap:4px;flex-wrap:wrap;
+  margin:9px 0 2px;font-size:10.5px;line-height:1}
+.chaine .etape{display:inline-flex;align-items:center;gap:4px;
+  padding:4px 7px;border-radius:20px;border:1px solid var(--line);
+  color:var(--muted);white-space:nowrap}
+.chaine .etape i{font-style:normal;font-size:9px;font-weight:700;
+  width:13px;height:13px;display:inline-flex;align-items:center;
+  justify-content:center;border-radius:50%;background:var(--bg);
+  border:1px solid var(--line);color:var(--muted)}
+.chaine .etape.fait{color:var(--acc2);border-color:#2a4437}
+.chaine .etape.fait i{background:var(--acc);border-color:var(--acc);color:#06120c}
+.chaine .etape.courant{color:var(--acc);border-color:var(--acc);
+  background:rgba(47,191,113,.10);font-weight:600}
+.chaine .etape.courant i{background:var(--acc);border-color:var(--acc);
+  color:#06120c;animation:pouls 1.8s ease-in-out infinite}
+.chaine .etape.a_venir{opacity:.55}
+.chaine .etape.hors{color:var(--danger, #e2584d);border-color:#5a2a26;opacity:.9}
+.chaine .fleche{color:#33483d;font-size:10px}
+.chaine.rejete .etape.hors i{background:#e2584d;border-color:#e2584d;color:#1a0b09}
+.chaine .attente{width:100%;margin-top:5px;color:var(--muted);font-size:10.5px;
+  font-style:italic}
+@keyframes pouls{0%,100%{opacity:1}50%{opacity:.55}}
+@media (max-width:520px){
+  .chaine{gap:3px;font-size:9.5px}
+  .chaine .etape{padding:3px 5px}
+  .chaine .etape i{width:11px;height:11px;font-size:8px}
+  .chaine .fleche{display:none}
+}

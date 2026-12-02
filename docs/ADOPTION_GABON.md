@@ -249,7 +249,7 @@ personnalisation promise, c'est la zone 3.
 
 ### 5.2 Ce que le prototype démontre (mesuré, pas promis)
 
-Résultats de `python3 pilot/test_pilot.py` — **194 vérifications, 194 réussies** — et de
+Résultats de `python3 pilot/test_pilot.py` — **204 vérifications, 204 réussies** — et de
 `python3 pilot/test_imap.py` — **21 vérifications** :
 
 | Propriété | Mesure |
@@ -283,7 +283,9 @@ Fonctions couvertes par le prototype :
 - **cloisonnement des habilitations** (public / interne / confidentiel) appliqué **dans la
   requête SQL**, pas seulement dans l'interface ;
 - **circuit de validation** contraint : reçu → en traitement → visé → signé → archivé, avec
-  refus des transitions illégales ;
+  refus des transitions illégales, et **dessiné sur chaque fiche** — cinq pastilles,
+  l'étape en cours, ce qu'on attend en clair. Un agent qui reprend un dossier voit où il en
+  est sans le demander à personne : c'est la différence entre un statut et une piste ;
 - **empreinte SHA-256** de chaque fichier, vérifiable, base de la valeur probante ;
 - **piste d'audit enchaînée par empreintes** : une ligne modifiée ou supprimée rompt la
   chaîne, et la vérification dit à quelle entrée (y compris pour un journal antérieur à

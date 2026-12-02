@@ -69,13 +69,48 @@ $('#search-form').addEventListener('submit', async (ev) => {
   } catch (e) { box.innerHTML = '<p class="msg err">' + esc(e.message) + '</p>'; }
 });
 
+/* ── Le circuit, dessiné ─────────────────────────────────────
+   Cinq étapes, toujours les mêmes, toujours dans le même ordre : l'agent
+   voit d'un coup d'œil ce qui est fait et ce qui reste, sans lire une
+   étiquette « visé » et deviner ce qu'elle implique. Le serveur décide de
+   l'état de chaque étape ; l'affichage ne fait que le rendre. */
+const ETAPES = [
+  ['recu', 'Reçu'], ['en_traitement', 'En traitement'], ['vise', 'Visé'],
+  ['signe', 'Signé'], ['archive', 'Archivé'],
+];
+
+const filChaine = (chaine) => {
+  if (!chaine || !chaine.etapes) return '';
+  if (chaine.rejete) {
+    // une seule croix : répéter ✗ sur les quatre étapes restantes dirait
+    // « quatre échecs » là où il n'y a qu'une décision
+    return `<div class="chaine rejete" title="Ce document a été rejeté">
+      <span class="etape fait"><i>✓</i>Reçu</span><span class="fleche">→</span>
+      <span class="etape hors"><i>✗</i>Rejeté</span>
+      <span class="attente">${esc(chaine.attente || '')}</span></div>`;
+  }
+  const morceaux = [];
+  ETAPES.forEach(([cle, libelle], i) => {
+    const etat = (chaine.etapes.find((x) => x.cle === cle) || {}).etat || 'a_venir';
+    const titre = etat === 'courant' ? 'Étape en cours'
+                : etat === 'fait' ? 'Fait' : 'À venir';
+    morceaux.push(
+      `<span class="etape ${etat}" title="${titre}">` +
+      `<i>${etat === 'fait' ? '✓' : etat === 'courant' ? '●' : i + 1}</i>` +
+      `${libelle}</span>`);
+    if (i < ETAPES.length - 1) morceaux.push('<span class="fleche">→</span>');
+  });
+  const reste = chaine.attente ? `<span class="attente">${esc(chaine.attente)}</span>` : '';
+  return `<div class="chaine">${morceaux.join('')}${reste}</div>`;
+};
+
 const docCard = (d, extrait) => `
   <article class="doc">
     <h3>${esc(d.title)}</h3>
     <div class="ref">${esc(d.reference || '—')}</div>
+    ${filChaine(d.chaine)}
     <div class="meta">
       <span class="badge ${esc(d.classification)}">${esc(d.classification)}</span>
-      <span class="badge status">${esc(LABEL[d.status] || d.status)}</span>
       <span>${esc(d.correspondent || '')}</span>
       <span>${esc((d.doc_date || '').slice(0, 10))}</span>
       ${d.folder_path ? `<span class="dossier">📁 ${esc(d.folder_path)}</span>` : ''}
@@ -431,6 +466,7 @@ async function loadParapheur() {
       <article class="doc" data-id="${d.id}">
         <h3>${esc(d.title)}</h3>
         <div class="ref">${esc(d.reference || '—')}</div>
+        ${filChaine(d.chaine)}
         <div class="meta">
           <span class="badge status">${esc(LABEL[d.status] || d.status)}</span>
           <span>${d.visas} visa(s)</span>

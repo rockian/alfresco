@@ -233,6 +233,10 @@ TRANSITIONS = {
 }
 
 CLASSIFICATION_ORDER = {"public": 0, "interne": 1, "confidentiel": 2}
+# Le circuit, dans l'ordre où il se parcourt. `rejete` n'y figure pas : c'est
+# une sortie, pas une étape — l'afficher comme cinquième case donnerait à
+# croire qu'on y arrive normalement.
+CHAINE = ["recu", "en_traitement", "vise", "signe", "archive"]
 
 # RLock et non Lock : _ingest() détient le verrou et attach_file() le reprend.
 # Avec un Lock simple, on obtenait un interblocage silencieux — le thread du
@@ -582,6 +586,46 @@ def reference_courte(record: dict) -> str:
     if m:
         return m.group(0).replace(" ", "")
     return ref
+
+
+def etape_chaine(record: dict, visas: int = 0) -> dict:
+    """Où en est ce document dans le circuit, et que peut-on faire ensuite ?
+
+    L'interface n'affichait qu'une étiquette (« Visé »). Un agent qui ouvre
+    un dossier a besoin de voir la chaîne entière : ce qui est fait, ce qui
+    reste, et qui bloque. On renvoie donc les cinq étapes avec leur état,
+    plutôt que de laisser le client recalculer une règle de gestion.
+    """
+    statut = record.get("status") or "recu"
+    rejete = statut == "rejete"
+    try:
+        rang = CHAINE.index(statut)
+    except ValueError:
+        rang = -1                     # rejeté : hors chaîne
+    etapes = []
+    for i, cle in enumerate(CHAINE):
+        if rejete:
+            etat = "fait" if i == 0 else "hors"
+        elif i < rang:
+            etat = "fait"
+        elif i == rang:
+            etat = "courant"
+        else:
+            etat = "a_venir"
+        etapes.append({"cle": cle, "etat": etat})
+    return {
+        "statut": statut,
+        "etapes": etapes,
+        "rang": rang,
+        "total": len(CHAINE),
+        "rejete": rejete,
+        "suivantes": TRANSITIONS.get(statut, []),
+        "visas": visas,
+        # ce qui manque pour avancer, en clair : c'est ce que l'agent cherche
+        "attente": ("rejeté — aucune suite" if rejete else
+                    "circuit terminé" if not TRANSITIONS.get(statut) else
+                    f"en attente de « {TRANSITIONS[statut][0]} »"),
+    }
 
 
 def verify_url(record: dict, cle: bytes | None = None) -> str:
@@ -1265,6 +1309,11 @@ class Handler(BaseHTTPRequestHandler):
                 user = self._require("lire", rec)
                 if user is None:
                     return
+                with connect(self.db_path) as conn:
+                    _v = conn.execute("SELECT COUNT(*) AS n FROM visas WHERE record_id=?",
+                                      (rec["id"],)).fetchone()["n"]
+                rec = dict(rec)
+                rec["chaine"] = etape_chaine(rec, _v)
                 return self._json(200, rec)
             m = re.fullmatch(r"/api/records/(\d+)/liens", path)
             if m:
@@ -1308,7 +1357,14 @@ class Handler(BaseHTTPRequestHandler):
                            FROM records r
                            WHERE r.deleted=0 AND r.status IN ('recu','en_traitement','vise')
                            ORDER BY r.updated_at DESC LIMIT 50""").fetchall()
-                    return self._json(200, {"documents": [dict(x) for x in rows]})
+                    # le parapheur dessine le même circuit : l'agent voit, sur
+                    # la pièce qu'il doit viser, où elle en est de la chaîne
+                    sortie = []
+                    for x in rows:
+                        d = dict(x)
+                        d["chaine"] = etape_chaine(d, d.get("visas") or 0)
+                        sortie.append(d)
+                    return self._json(200, {"documents": sortie})
             m = re.fullmatch(r"/api/records/(\d+)/visas", path)
             if m:
                 with connect(self.db_path) as conn:
@@ -1408,7 +1464,14 @@ class Handler(BaseHTTPRequestHandler):
                                    size_bytes, folder_path, filename
                             FROM records WHERE deleted=0 AND classification IN ({marks})
                             ORDER BY updated_at DESC LIMIT 100""", avec_droit).fetchall()
-                    return self._json(200, {"resultats": [dict(r) for r in rows]})
+                    # l'état de chaîne accompagne chaque ligne : la carte de
+                    # l'interface dessine le circuit sans requête de plus
+                    sortie = []
+                    for r in rows:
+                        d = dict(r)
+                        d["chaine"] = etape_chaine(d)
+                        sortie.append(d)
+                    return self._json(200, {"resultats": sortie})
             return self._err(404, "route inconnue")
         except KeyError as exc:
             return self._err(404, str(exc))

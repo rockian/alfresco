@@ -940,6 +940,68 @@ def _corps(port, db, tmp, proc):
         st, _, _, _ = http(port, "/lien/" + lien["jeton"] + "/fichier", session="")
         check("la pièce du lien révoqué est refusée (410)", st == 410, f"HTTP {st}")
 
+        print("\n=== L'ÉTAT DE CHAÎNE, DESSINÉ DANS L'INTERFACE ===")
+        st, body, _, _ = http(port, "/api/records", session=SESSIONS["marie"])
+        docs = json.loads(body)["resultats"]
+        avec_chaine = [d for d in docs if d.get("chaine")]
+        check("chaque document de la liste porte son état de chaîne",
+              len(avec_chaine) == len(docs) and docs, f"{len(avec_chaine)}/{len(docs)}")
+        if avec_chaine:
+            c0 = avec_chaine[0]["chaine"]
+            check("la chaîne a cinq étapes, dans l'ordre du circuit",
+                  [e["cle"] for e in c0["etapes"]] ==
+                  ["recu", "en_traitement", "vise", "signe", "archive"],
+                  ", ".join(e["cle"] for e in c0["etapes"]))
+            _courantes = sum(1 for e in c0["etapes"] if e["etat"] == "courant")
+            check("une étape exactement est marquée « en cours »",
+                  _courantes == 1, f"{_courantes} étape(s) en cours")
+            check("l'état dit ce qu'on attend, en clair", bool(c0.get("attente")),
+                  c0.get("attente"))
+
+        # après un rejet, la chaîne sort du circuit au lieu de mentir
+        st, body, _, _ = http(port, "/api/records", "POST",
+                              json.dumps({"title": "Document à rejeter"}).encode(),
+                              {"Content-Type": "application/json"},
+                              session=SESSIONS["marie"])
+        doc_r = json.loads(body)["id"]
+        http(port, f"/api/records/{doc_r}/transitions", "POST",
+             json.dumps({"vers": "rejete"}).encode(),
+             {"Content-Type": "application/json"}, session=SESSIONS["marie"])
+        st, body, _, _ = http(port, f"/api/records/{doc_r}", session=SESSIONS["marie"])
+        cr = json.loads(body)["chaine"]
+        check("un document rejeté est marqué hors chaîne",
+              cr["rejete"] and cr["attente"].startswith("rejeté"), cr["attente"])
+        check("aucune étape n'est proposée comme « à venir » après un rejet",
+              not any(e["etat"] == "a_venir" for e in cr["etapes"]))
+        check("aucune étape n'est non plus marquée « en cours » après un rejet",
+              not any(e["etat"] == "courant" for e in cr["etapes"]))
+
+        # la progression suit les transitions
+        st, body, _, _ = http(port, "/api/records", "POST",
+                              json.dumps({"title": "Document à faire avancer"}).encode(),
+                              {"Content-Type": "application/json"},
+                              session=SESSIONS["marie"])
+        doc_a = json.loads(body)["id"]
+        rangs = []
+        for cible in ("en_traitement", "vise"):
+            http(port, f"/api/records/{doc_a}/transitions", "POST",
+                 json.dumps({"vers": cible}).encode(),
+                 {"Content-Type": "application/json"}, session=SESSIONS["marie"])
+            st, body, _, _ = http(port, f"/api/records/{doc_a}", session=SESSIONS["marie"])
+            rangs.append(json.loads(body)["chaine"]["rang"])
+        check("l'étape courante avance à chaque transition", rangs == [1, 2], str(rangs))
+        st, body, _, _ = http(port, f"/api/records/{doc_a}", session=SESSIONS["marie"])
+        cfin = json.loads(body)["chaine"]
+        check("l'étape « visé » est la 3e sur 5", cfin["rang"] == 2 and cfin["total"] == 5,
+              f"{cfin['rang'] + 1}/{cfin['total']}")
+
+        # le parapheur doit dessiner le même circuit
+        st, body, _, _ = http(port, "/api/parapheur/a-traiter", session=SESSIONS["marie"])
+        att = json.loads(body)["documents"]
+        check("le parapheur joint l'état de chaîne à chaque pièce",
+              all(x.get("chaine", {}).get("etapes") for x in att) if att else True,
+              f"{len(att)} pièce(s)")
+
         print("\n=== LIEN PROTÉGÉ : UNE PIÈCE COMPTABLE SANS ACCÈS LIBRE ===")
         # un document interne ne reçoit plus un refus sec, mais un lien qui
         # exige le code remis à l'agent qui l'a créé. On part d'un document
