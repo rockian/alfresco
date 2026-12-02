@@ -82,9 +82,12 @@ for methode, chemin in ROUTES:
     print(f"  {'✓' if ok else '✗'} {methode:8} {chemin:42} → {st}")
 
 print("\n=== ROUTES PUBLIQUES (par nécessité) ===")
-for chemin in ["/lien/AAAAAAAAAAAAAAAAAAAAAAAA", "/document/1"]:
+# Pages publiques par conception. /document/{id} n'en fait pas partie : il
+# exige une session (401), ce qui est le comportement voulu.
+for chemin, attendus in [("/lien/AAAAAAAAAAAAAAAAAAAAAAAA", (404,)),
+                         ("/document/1", (401, 403))]:
     st, _ = appel("GET", chemin)
-    print(f"  {'✓' if st in (404, 403, 200) else '✗'} GET      {chemin:46} → {st}")
+    print(f"  {'✓' if st in attendus else '✗'} GET      {chemin:46} → {st}")
 for chemin in sorted(PUBLIQUES):
     methode = "POST" if chemin.endswith(("login", "logout")) else "GET"
     st, _ = appel(methode, chemin)

@@ -33,6 +33,7 @@ import time
 
 DUREE_DEFAUT = None              # pas d'expiration : une écriture comptable vit des années
 DUREE_MAX = 3650                 # 10 ans, au cas où l'on veuille borner
+DEFAULT_CLASSIFICATION = "interne"   # en l'absence de champ, on suppose le plus fermé
 
 
 def empreinte(jeton: str) -> str:
@@ -105,13 +106,6 @@ def resoudre(conn, jeton: str) -> dict | None:
     return dict(row) if row else None
 
 
-def noter_consultation(conn, lien_id: int) -> None:
-    conn.execute("UPDATE liens SET consultations=consultations+1, "
-                 "derniere_le=? WHERE id=?",
-                 (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), lien_id))
-    conn.commit()
-
-
 def revoquer(conn, lien_id: int, acteur: str, motif: str = "") -> bool:
     cur = conn.execute("UPDATE liens SET revoque_le=?, revoque_par=?, motif=? "
                        "WHERE id=? AND revoque_le IS NULL",
@@ -125,18 +119,134 @@ def lister(conn, record_id: int) -> list[dict]:
     """Liens d'un document — sans le jeton, qui n'existe plus en clair."""
     return [dict(r) for r in conn.execute(
         """SELECT id, cree_le, cree_par, libelle, expire_le, revoque_le,
-                  consultations, derniere_le
+                  consultations, derniere_le, protection, essais
            FROM liens WHERE record_id=? ORDER BY id DESC""", (record_id,))]
 
 
 def peut_etre_public(record: dict) -> bool:
-    """Seul un document `public` peut recevoir un lien ouvert.
+    """Seul un document `public` peut recevoir un lien ouvert, sans code.
 
     Un lien qu'on colle dans un courriel est, de fait, une publication. Le
     service ne peut pas prétendre contrôler qui lit un `interne` si l'adresse
-    circule — il refuse donc de fabriquer le lien.
+    circule — il refuse donc de fabriquer un lien ouvert.
+
+    Depuis l'ouverture aux pièces comptables, les autres documents ont une
+    **seconde voie** : un lien protégé par un code (voir `code_lien`). Le
+    document reste alors inaccessible à qui détient l'adresse seule — ce qui
+    est le cas réel d'un lien collé dans Sage, dont l'URL finit dans des
+    sauvegardes, des journaux de proxy et des exports.
     """
-    return (record.get("classification") or "interne") == "public"
+    return (record.get("classification") or DEFAULT_CLASSIFICATION) == "public"
+
+
+# ───────────────────────────────────── liens protégés par un code
+
+CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"    # sans 0/O, 1/I, L : dicté au téléphone
+CODE_LONGUEUR = 12                                   # ~59 bits
+CODE_DUREE_DEFAUT = 365                              # un an : le temps d'un contrôle
+CODE_DUREE_MAX = 3650
+CODE_ESSAIS_MAX = 10                                 # par lien, jamais remis à zéro
+
+
+def _normaliser_code(code: str) -> str:
+    """Le code se dicte et se recopie : on ignore casse, espaces et tirets."""
+    return "".join(c for c in (code or "").upper() if c in CODE_ALPHABET)
+
+
+def generer_code() -> str:
+    brut = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LONGUEUR))
+    return "-".join(brut[i:i + 4] for i in range(0, CODE_LONGUEUR, 4))
+
+
+def empreinte_code(code: str) -> str:
+    """Empreinte du code d'accès. Un code court se casse hors ligne : scrypt."""
+    from auth import hash_password          # import tardif : évite un cycle
+    return hash_password("code:" + _normaliser_code(code))
+
+
+def verifier_code(code: str, stored: str) -> bool:
+    from auth import verify_password
+    return bool(stored) and verify_password("code:" + _normaliser_code(code), stored)
+
+
+def creer_protege(conn, record_id: int, acteur: str, libelle: str = "",
+                  duree: int | None = CODE_DUREE_DEFAUT) -> dict:
+    """Crée un lien protégé et renvoie {id, url, code, expire_le}.
+
+    Le code n'est montré qu'une fois, comme le jeton : seule son empreinte
+    scrypt reste en base.
+    """
+    jeton = secrets.token_urlsafe(18)
+    code = generer_code()
+    duree = CODE_DUREE_DEFAUT if duree is None else max(1, min(int(duree), CODE_DUREE_MAX))
+    expire = int(time.time()) + duree if duree else None
+    conn.execute(
+        """INSERT INTO liens(empreinte, record_id, cree_le, cree_par, libelle,
+                             expire_le, consultations, protection, code_empreinte,
+                             essais)
+           VALUES (?,?,?,?,?,?,0,'code',?,0)""",
+        (empreinte(jeton), record_id,
+         time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+         acteur, (libelle or "")[:120], expire, empreinte_code(code)))
+    conn.commit()
+    ligne = conn.execute("SELECT id FROM liens WHERE empreinte=?",
+                         (empreinte(jeton),)).fetchone()
+    return {"id": ligne["id"], "jeton": jeton, "code": code,
+            "url": url_lien(jeton), "expire_le": expire}
+
+
+def est_protege(lien: dict) -> bool:
+    return (lien.get("protection") or "ouvert") == "code"
+
+
+def peut_acceder(lien: dict, code: str | None,
+                 maintenant: float | None = None) -> tuple[bool, str]:
+    """Un lien protégé est-il ouvert avec ce code ? (valide, motif)."""
+    ok, motif = valide(lien, maintenant)
+    if not ok:
+        return False, motif
+    if not est_protege(lien):
+        return True, ""
+    restants = CODE_ESSAIS_MAX - int(lien.get("essais") or 0)
+    if restants <= 0:
+        return False, ("trop de tentatives sur ce lien : il est verrouillé. "
+                       "Demandez un nouveau lien au service qui vous l'a remis.")
+    if not code:
+        return False, "code nécessaire"
+    if not verifier_code(code, lien.get("code_empreinte")):
+        return False, f"code incorrect ({max(restants - 1, 0)} essai(s) restant(s))"
+    return True, ""
+
+
+def noter_essai(conn, lien_id: int) -> int:
+    """Compte une tentative ratée. Renvoie le nombre d'essais restants."""
+    conn.execute("UPDATE liens SET essais=essais+1 WHERE id=?", (lien_id,))
+    conn.commit()
+    row = conn.execute("SELECT essais FROM liens WHERE id=?", (lien_id,)).fetchone()
+    return max(CODE_ESSAIS_MAX - int(row["essais"]), 0)
+
+
+def noter_consultation(conn, lien_id: int, ip: str = "", acteur: str = "") -> None:
+    """Consigne une consultation : compteur, date, et la trace détaillée.
+
+    Le compteur ne dit pas *qui* a ouvert un lien collé dans une écriture
+    comptable. Le service qui l'a émis doit pouvoir répondre à « d'où a-t-on
+    consulté cette pièce ? » — c'est le journal `lien_consultations`.
+    """
+    maintenant = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    conn.execute("UPDATE liens SET consultations=consultations+1, derniere_le=? "
+                 "WHERE id=?", (maintenant, lien_id))
+    conn.execute("""INSERT INTO lien_consultations(lien_id, at, ip, acteur)
+                    VALUES (?,?,?,?)""",
+                 (lien_id, maintenant, (ip or "")[:64], (acteur or "")[:80]))
+    conn.commit()
+
+
+def consultations(conn, lien_id: int, limite: int = 50) -> list[dict]:
+    """Les dernières consultations d'un lien, pour l'écran du document."""
+    return [dict(r) for r in conn.execute(
+        """SELECT at, ip, acteur FROM lien_consultations
+           WHERE lien_id=? ORDER BY id DESC LIMIT ?""", (lien_id, limite))]
 
 
 def texte_a_coller(reference: str, url: str) -> str:

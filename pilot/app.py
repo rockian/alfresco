@@ -35,7 +35,7 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import parapheur
 import webdav
@@ -157,9 +157,25 @@ CREATE TABLE IF NOT EXISTS liens (
     revoque_par  TEXT,
     motif        TEXT,
     consultations INTEGER NOT NULL DEFAULT 0,
-    derniere_le  TEXT
+    derniere_le  TEXT,
+    -- protection : « ouvert » (document public) ou « code » (lien protégé)
+    protection   TEXT NOT NULL DEFAULT 'ouvert',
+    code_empreinte TEXT,
+    essais       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_liens_record ON liens(record_id);
+
+-- Journal des consultations d'un lien : un compteur ne dit pas qui a ouvert
+-- une pièce comptable, ni d'où. Le service qui a émis le lien doit pouvoir
+-- répondre à « ce document a-t-il été consulté, et depuis où ? ».
+CREATE TABLE IF NOT EXISTS lien_consultations (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    lien_id  INTEGER NOT NULL,
+    at       TEXT NOT NULL,
+    ip       TEXT,
+    acteur   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_lien_consult_lien ON lien_consultations(lien_id);
 
 -- Clés locales (cachet des liens publics) : conservées avec la base pour que
 -- la sauvegarde d'un seul fichier suffise.
@@ -249,6 +265,14 @@ def init_db(db_path: str) -> None:
         ensure_root_folders(conn)
         ensure_taxonomie(conn)
         reprendre_sequences(conn)
+        # migration : liens protégés par un code et journal des consultations
+        lcols = {r["name"] for r in conn.execute("PRAGMA table_info(liens)")}
+        if "protection" not in lcols:
+            conn.execute("ALTER TABLE liens ADD COLUMN protection TEXT NOT NULL DEFAULT 'ouvert'")
+            conn.execute("ALTER TABLE liens ADD COLUMN code_empreinte TEXT")
+            conn.execute("ALTER TABLE liens ADD COLUMN essais INTEGER NOT NULL DEFAULT 0")
+            conn.commit()
+            print("[keli] migration liens : colonnes de protection ajoutées")
         # migration : chaîne d'audit sur une base existante
         acols = {r["name"] for r in conn.execute("PRAGMA table_info(audit)")}
         if "hash" not in acols:
@@ -508,6 +532,25 @@ def visas_raw(conn: sqlite3.Connection, record_id: int) -> list[dict]:
     rows = conn.execute("SELECT * FROM visas WHERE record_id=? ORDER BY id",
                         (record_id,)).fetchall()
     return [dict(r) for r in rows]
+
+
+def _court(ip: str) -> str:
+    """Adresse IP abrégée : « 196.201.12.0 » plutôt que « 196.201.12.47 ».
+
+    Le journal doit permettre de distinguer « consultation depuis le bureau »
+    de « consultation depuis l'étranger », pas de retrouver un poste. Une
+    adresse complète est une donnée personnelle (loi 025-2023, art. 27).
+    """
+    ip = (ip or "").strip()
+    # une adresse de test (127.0.0.1) n'a rien d'une donnée personnelle : la
+    # tronquer donnerait « 127.0.0.0 », qui ne veut rien dire dans un journal
+    if ip in ("127.0.0.1", "::1", "localhost"):
+        return "poste local"
+    if ip.count(".") == 3:
+        return ip.rsplit(".", 1)[0] + ".0"
+    if ":" in ip:
+        return ":".join(ip.split(":")[:4]) + "::"
+    return ip
 
 
 def e(x) -> str:
@@ -1229,7 +1272,13 @@ class Handler(BaseHTTPRequestHandler):
                     rec = get_record(conn, int(m.group(1)))
                     if self._require("lire", rec) is None:
                         return
-                    return self._json(200, {"liens": liens.lister(conn, rec["id"])})
+                    sortie = liens.lister(conn, rec["id"])
+                    for ligne in sortie:
+                        ligne["essais_restants"] = max(0, liens.CODE_ESSAIS_MAX -
+                                                       int(ligne.get("essais") or 0)) \
+                            if ligne.get("protection") == "code" else None
+                        ligne["journal"] = liens.consultations(conn, ligne["id"], 20)
+                    return self._json(200, {"liens": sortie})
             m = re.fullmatch(r"/api/records/(\d+)/audit", path)
             if m:
                 with connect(self.db_path) as conn:
@@ -1372,6 +1421,11 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         try:
+            # Soumission du code d'un lien protégé. C'est un formulaire HTML,
+            # pas du JSON : d'où le corps analysé en paires clé=valeur.
+            m = re.fullmatch(r"/lien/([A-Za-z0-9_-]{12,64})", path)
+            if m:
+                return self._post_code_lien(m.group(1))
             if path == "/api/auth/login":
                 return self._handle_login(self._json_body())
             if path == "/api/auth/logout":
@@ -1546,27 +1600,34 @@ class Handler(BaseHTTPRequestHandler):
                 p = self._json_body()
                 with connect(self.db_path) as conn:
                     rec = get_record(conn, int(m.group(1)))
+                    # Un document public reçoit un lien ouvert : rien à saisir,
+                    # c'est ce qui convient à une circulaire ou à un arrêté.
+                    # Tout le reste (facture, courrier nominatif, marché) reçoit
+                    # un lien **protégé par un code** : l'adresse circule — elle
+                    # finit dans les sauvegardes, les journaux du proxy et les
+                    # exports du logiciel comptable — mais elle ne suffit pas à
+                    # lire la pièce.
                     public = liens.peut_etre_public(rec)
-                    if not public:
-                        # Refus de fabriquer un lien ouvert pour un document
-                        # interne : sa page répondrait « Consultation réservée »
-                        # et son fichier 403. Renvoyer une adresse inerte
-                        # ferait croire que la pièce est publiée.
-                        return self._json(403, {"erreur":
-                            "seul un document « public » peut recevoir un lien ouvert ; "
-                            f"celui-ci est « {rec.get('classification')} ». "
-                            f"Utilisez le lien interne /document/{rec['id']}, "
-                            "qui exige une session."})
-                    cree = liens.creer(conn, rec["id"], user["username"],
-                                       p.get("libelle", ""), p.get("duree"))
+                    if public:
+                        cree = liens.creer(conn, rec["id"], user["username"],
+                                           p.get("libelle", ""), p.get("duree"))
+                    else:
+                        cree = liens.creer_protege(conn, rec["id"], user["username"],
+                                                   p.get("libelle", ""), p.get("duree"))
                     audit(conn, rec["id"], "lien_cree", user["username"],
-                          f"{'public' if public else 'consultation'} · {cree['url'][:64]}")
+                          f"{'ouvert' if public else 'protégé par code'} · "
+                          f"{cree['url'][:64]}")
                     conn.commit()
-                return self._json(201, {
+                reponse = {
                     "id": cree["id"], "url": cree["url"], "jeton": cree["jeton"],
                     "expire_le": cree["expire_le"], "public": public,
+                    "protection": "ouvert" if public else "code",
                     "a_coller": liens.texte_a_coller(rec["reference"], cree["url"]),
-                })
+                }
+                if not public:
+                    reponse["code"] = cree["code"]
+                    reponse["a_coller"] += " · code " + cree["code"]
+                return self._json(201, reponse)
             m = re.fullmatch(r"/api/liens/(\d+)/revoquer", path)
             if m:
                 user = self._require("viser")
@@ -1915,6 +1976,128 @@ class Handler(BaseHTTPRequestHandler):
             conn.commit()
         self._send(201, b"", ctype="text/plain")
 
+    # ── lien protégé par un code ─────────────────────────────
+    def _code_en_cookie(self, jeton: str) -> str:
+        """Le code remis une fois, retenu dans un cookie propre à ce lien.
+
+        Sans lui, ouvrir trois pièces d'une même écriture demanderait trois
+        fois le même code — et un comptable qui doit ressaisir un code trois
+        fois préfère copier le fichier sur son bureau. Le cookie porte
+        l'empreinte du jeton dans son nom : deux liens ne se mélangent pas.
+        """
+        brut = self.headers.get("Cookie") or ""
+        nom = "keli_code_" + hashlib.sha256(jeton.encode()).hexdigest()[:12]
+        for morceau in brut.split(";"):
+            if "=" in morceau:
+                k, v = morceau.strip().split("=", 1)
+                if k == nom:
+                    return unquote(v)
+        return ""
+
+    def _post_code_lien(self, jeton: str):
+        """Vérifie le code, pose le cookie et renvoie vers la pièce.
+
+        On ne répond jamais par un fragment de page ici : une redirection
+        évite qu'un rafraîchissement ne renvoie le code, et l'adresse ne le
+        contient pas — il ne finira donc pas dans l'historique du navigateur.
+        """
+        with connect(self.db_path) as conn:
+            lien = liens.resoudre(conn, jeton)
+            if not lien:
+                return self._page_lien_erreur("Lien inconnu",
+                                              "Cette adresse ne correspond à aucun lien.")
+            ok, motif = liens.valide(lien)
+            if not ok:
+                return self._page_lien_erreur("Lien désactivé", motif.capitalize() + ".")
+            rec = get_record(conn, lien["record_id"])
+            if not liens.est_protege(lien):
+                return self._send(303, b"", extra={"Location": f"/lien/{jeton}"})
+            ip = (self.headers.get("X-Forwarded-For") or
+                  (self.client_address[0] if self.client_address else ""))
+            ip = ip.split(",")[0].strip()
+            corps = self._body().decode("utf-8", "replace")
+            code = ""
+            for paire in corps.split("&"):
+                if "=" in paire:
+                    k, v = paire.split("=", 1)
+                    if k == "code":
+                        code = unquote(v.replace("+", " "))
+            # On vérifie une fois, on compte une seule fois. `peut_acceder`
+            # était appelé deux fois : d'où un essai décompté en trop.
+            ok, motif = liens.peut_acceder(lien, code)
+            if not ok:
+                if code and "incorrect" in motif:
+                    restants = liens.noter_essai(conn, lien["id"])
+                    audit(conn, lien["record_id"], "lien_code_refuse",
+                          "code:" + _court(ip),
+                          f"lien {lien['id']} — {restants} essai(s) restant(s)")
+                    conn.commit()
+                    if restants == 0:
+                        return self._page_code(jeton, rec, "trop de tentatives sur ce lien")
+                    return self._page_code(jeton, rec, f"code incorrect ({restants} essai)")
+                return self._page_code(jeton, rec, motif)
+            nom = "keli_code_" + hashlib.sha256(jeton.encode()).hexdigest()[:12]
+            valeur = quote(liens._normaliser_code(code), safe="")
+            # 30 jours, pas 1 an : le navigateur d'un poste partagé ne doit pas
+            # retenir éternellement l'accès à une pièce comptable.
+            cookie = (f"{nom}={valeur}; Path=/lien/{jeton}; Max-Age=2592000; "
+                      "HttpOnly; SameSite=Lax")
+            audit(conn, lien["record_id"], "lien_code_accepte", "code:" + _court(ip),
+                  f"lien {lien['id']}")
+            conn.commit()
+        return self._send(303, b"", extra={"Location": f"/lien/{jeton}",
+                                            "Set-Cookie": cookie})
+
+    def _page_code(self, jeton: str, rec: dict, erreur: str = "", restants: str = ""):
+        """Demande le code d'un lien protégé. C'est cette page que voit le
+        contrôleur, le comptable, l'auditeur — pas l'agent qui a créé le lien.
+        """
+        message = ""
+        rouge = "incorrect" in erreur or "verrouillé" in erreur
+        if not erreur or erreur == "code nécessaire":
+            message = ("Cette pièce est protégée. Saisissez le code à trois groupes "
+                       "qui accompagne l'adresse.")
+        elif erreur.startswith("code incorrect"):
+            import re as _re
+            reste = _re.search(r"\((\d+) essai", erreur)
+            message = "Code incorrect."
+            if reste:
+                n = int(reste.group(1))
+                message += (f" Il reste {n} essai{'s' if n > 1 else ''}." if n > 0
+                            else " Ce lien va se verrouiller.")
+        else:
+            message = erreur[0].upper() + erreur[1:]
+            if not message.endswith("."):
+                message += "."
+        return self._send(200, f"""<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pièce protégée — KELI</title>
+<style>body{{background:#0e1512;color:#e8f0ec;font:15px/1.6 system-ui,sans-serif;
+margin:0;padding:22px;max-width:520px}}.k{{background:#14201b;border:1px solid #22322a;
+border-radius:12px;padding:20px;margin-bottom:13px}}h1{{font-size:18px;margin:0 0 6px}}
+.tag{{color:#8fa89b;font-size:11.5px;letter-spacing:.06em}}p{{color:#c3d7cc;font-size:14px}}
+input{{width:100%;box-sizing:border-box;background:#0e1512;border:1px solid #22322a;
+color:#e8f0ec;border-radius:8px;padding:12px;font:16px ui-monospace,monospace;
+letter-spacing:.12em;text-align:center;text-transform:uppercase;margin:12px 0}}
+input:focus{{outline:2px solid #2fbf71;border-color:#2fbf71}}
+button{{width:100%;background:#2fbf71;color:#04140f;border:0;border-radius:8px;
+padding:12px;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer}}
+.ref{{font-family:ui-monospace,monospace;font-size:12px;color:#8fa89b}}</style></head><body>
+<div class="k"><div class="tag">RÉPUBLIQUE GABONAISE — GESTION DOCUMENTAIRE</div>
+<h1>{e(rec.get('reference'))}</h1>
+<div class="ref">{e(rec.get('title'))}</div></div>
+<div class="k"><div class="tag">PIÈCE PROTÉGÉE</div>
+<p style="color:{'#e2584d' if rouge else '#c3d7cc'}">{e(message)}</p>
+<form method="POST" action="/lien/{e(jeton)}">
+  <input name="code" inputmode="text" autocomplete="off" autofocus
+         placeholder="XXXX-XXXX-XXXX" aria-label="Code d'accès">
+  <button type="submit">Ouvrir la pièce</button>
+</form>
+<p style="font-size:12px;color:#8fa89b;margin-top:14px">Le code figure sur le
+message qui accompagnait le lien. Une fois saisie, cette pièce reste ouverte
+pour votre navigateur pendant 30 jours.</p></div>
+</body></html>""".encode("utf-8"), ctype="text/html; charset=utf-8")
+
     def _page_lien(self, jeton: str):
         """Page publique d'un lien permanent — cible d'une écriture comptable.
 
@@ -1939,17 +2122,39 @@ class Handler(BaseHTTPRequestHandler):
                 return self._page_lien_erreur(
                     "Document supprimé",
                     "Le document visé par ce lien a été supprimé du registre.")
-            if not liens.peut_etre_public(rec):
-                return self._page_lien_erreur(
-                    "Consultation réservée",
-                    "Ce document n'est pas public : ouvrez-le depuis l'application "
-                    "avec votre compte.")
+
+            # Un lien ouvert ne s'ouvre que sur un document public ; un lien
+            # protégé exige le code remis à l'émetteur. Un document interne
+            # accessible par un lien ouvert est un lien fabriqué avant la règle
+            # ou par un autre chemin : on refuse.
+            ip = (self.headers.get("X-Forwarded-For") or
+                  self.client_address[0] if self.client_address else "")
+            ip = ip.split(",")[0].strip()
+            if liens.est_protege(lien):
+                # le cookie évite de redicter le code à chaque ligne de l'écriture
+                deja = self._code_en_cookie(jeton)
+                ok2, motif2 = liens.peut_acceder(lien, deja)
+                if not ok2:
+                    if deja and "incorrect" in motif2:
+                        # code périmé en cookie : on le jette et on redemande
+                        pass
+                    return self._page_code(jeton, rec, motif2 if deja else "")
+                liens.noter_consultation(conn, lien["id"], _court(ip), "code")
+                audit(conn, rec["id"], "lien_consulte", "code:" + _court(ip),
+                      f"consultation du lien protégé {lien['id']}")
+            else:
+                if not liens.peut_etre_public(rec):
+                    return self._page_lien_erreur(
+                        "Consultation réservée",
+                        "Ce document n'est pas public : ouvrez-le depuis l'application "
+                        "avec votre compte.")
+                liens.noter_consultation(conn, lien["id"], _court(ip), "public")
+                audit(conn, rec["id"], "lien_consulte", "public",
+                      f"consultation du lien {lien['id']}")
+
             visas = list_visas(conn, rec["id"])
             blob = conn.execute("SELECT data FROM blobs WHERE record_id=?",
                                 (rec["id"],)).fetchone()
-            liens.noter_consultation(conn, lien["id"])
-            audit(conn, rec["id"], "lien_consulte", "public",
-                  f"consultation du lien {lien['id']}")
 
         conforme = None
         if blob:
@@ -2000,15 +2205,26 @@ code{{font-family:ui-monospace,monospace;font-size:11px;word-break:break-all;col
                 rec = get_record(conn, lien["record_id"])
             except KeyError:
                 return self._err(410, "document supprimé")
-            if not liens.peut_etre_public(rec):
-                return self._err(403, "document non public")
+            ip = (self.headers.get("X-Forwarded-For") or
+                  (self.client_address[0] if self.client_address else ""))
+            ip = ip.split(",")[0].strip()
+            if liens.est_protege(lien):
+                # le fichier applicable ne l'est pas plus que la page : même code
+                ok2, motif2 = liens.peut_acceder(lien, self._code_en_cookie(jeton))
+                if not ok2:
+                    return self._err(403, "code d'accès nécessaire")
+                acteur = "code"
+            else:
+                if not liens.peut_etre_public(rec):
+                    return self._err(403, "document non public")
+                acteur = "public"
             row = conn.execute("SELECT data FROM blobs WHERE record_id=?",
                                (rec["id"],)).fetchone()
             if not row:
                 return self._err(404, "aucun fichier attaché")
             data = bytes(row["data"])
-            liens.noter_consultation(conn, lien["id"])
-            audit(conn, rec["id"], "lien_telecharge", "public",
+            liens.noter_consultation(conn, lien["id"], _court(ip), acteur)
+            audit(conn, rec["id"], "lien_telecharge", acteur,
                   f"téléchargement via le lien {lien['id']}")
         nom = (rec.get("filename") or "document").replace('"', "")
         return self._send(200, data, ctype="application/octet-stream", extra={

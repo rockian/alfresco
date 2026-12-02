@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from urllib.parse import quote
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.join(APP_DIR, "app.py")
@@ -87,17 +88,33 @@ def se_connecter(port, username, password):
     return jeton
 
 
-def http(port, path, method="GET", data=None, headers=None, session=None):
+class _SansRedirection(urllib.request.HTTPRedirectHandler):
+    """Empêche urlopen de suivre un 303 : on veut lire le statut et le cookie.
+
+    Sans cela, le POST du code d'un lien protégé renvoyait 200 (la page
+    atteinte après redirection, sans cookie) au lieu du 303 qui porte le
+    Set-Cookie — et le test croyait à un refus.
+    """
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def http(port, path, method="GET", data=None, headers=None, session=None,
+         extra_headers=None, suivre_redirections=True):
     url = f"http://127.0.0.1:{port}{path}"
     h = dict(headers or {})
+    h.update(extra_headers or {})
     jeton = session if session is not None else SESSIONS.get("admin")
     if jeton:
         h.setdefault("Authorization", "Bearer " + jeton)
     req = urllib.request.Request(url, method=method, data=data, headers=h)
     t0 = time.perf_counter()
     set_cookie = ""
+    ouvrir = (urllib.request.urlopen if suivre_redirections else
+              urllib.request.build_opener(_SansRedirection).open)
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with ouvrir(req, timeout=10) as r:
             body = r.read()
             status = r.status
             set_cookie = r.headers.get("Set-Cookie") or ""
@@ -832,11 +849,16 @@ def _corps(port, db, tmp, proc):
         check("le format « à coller » tient sur une ligne",
               "\n" not in lien["a_coller"] and lien["url"] in lien["a_coller"])
 
+        # un document interne n'obtient pas de lien OUVERT : il obtient un
+        # lien protégé par un code (voir la section suivante), ou un refus si
+        # l'appelant exige explicitement un lien ouvert
         st, body, _, _ = http(port, "/api/records/1/liens", "POST",
                               json.dumps({"public": True}).encode(),
                               {"Content-Type": "application/json"},
                               session=SESSIONS["marie"])
-        check("un document interne n'obtient pas de lien ouvert (403)", st == 403, f"HTTP {st}")
+        check("un document interne n'obtient jamais de lien ouvert",
+              st == 201 and json.loads(body).get("protection") == "code",
+              f"HTTP {st}, protection={json.loads(body).get('protection')}")
         st, body, _, _ = http(port, "/api/records/2/liens", "POST",
                               json.dumps({}).encode(),
                               {"Content-Type": "application/json"},
@@ -917,6 +939,117 @@ def _corps(port, db, tmp, proc):
               f"HTTP {st}")
         st, _, _, _ = http(port, "/lien/" + lien["jeton"] + "/fichier", session="")
         check("la pièce du lien révoqué est refusée (410)", st == 410, f"HTTP {st}")
+
+        print("\n=== LIEN PROTÉGÉ : UNE PIÈCE COMPTABLE SANS ACCÈS LIBRE ===")
+        # un document interne ne reçoit plus un refus sec, mais un lien qui
+        # exige le code remis à l'agent qui l'a créé. On part d'un document
+        # neuf : les contrôles précédents ont déjà attaqué les documents de
+        # démonstration, et un lien verrouillé fausserait la suite.
+        st, body, _, _ = http(port, "/api/records", "POST",
+                              json.dumps({"title": "Facture fournisseur 2026-118",
+                                          "classification": "interne"}).encode(),
+                              {"Content-Type": "application/json"},
+                              session=SESSIONS["marie"])
+        doc_p = json.loads(body)["id"]
+        st, body, _, _ = http(port, f"/api/records/{doc_p}/liens", "POST",
+                              json.dumps({"libelle": "facture"}).encode(),
+                              {"Content-Type": "application/json"},
+                              session=SESSIONS["marie"])
+        prot = json.loads(body)
+        check("un document interne reçoit un lien protégé",
+              st == 201 and prot.get("protection") == "code", f"HTTP {st}")
+        check("le code fait trois groupes de quatre caractères",
+              len(prot.get("code", "").split("-")) == 3
+              and all(len(g) == 4 for g in prot["code"].split("-")), prot.get("code", ""))
+        import re as _re3
+        check("le code évite les caractères qu'on confond à l'oral (0/O, 1/I/L)",
+              not _re3.search(r"[01OIL]", prot["code"]), prot.get("code", ""))
+        check("le texte à coller porte aussi le code",
+              prot["code"] in prot["a_coller"], prot["a_coller"][-40:])
+
+        # le code n'est jamais stocké en clair
+        with sqlite3.connect(db) as c:
+            c.row_factory = sqlite3.Row
+            row = c.execute("SELECT code_empreinte FROM liens WHERE id=?",
+                            (prot["id"],)).fetchone()
+        check("le code n'est stocké que sous forme dérivée (scrypt)",
+              row["code_empreinte"].startswith("scrypt$")
+              and prot["code"].replace("-", "") not in row["code_empreinte"],
+              row["code_empreinte"][:22] + "…")
+
+        jeton_p = prot["jeton"]
+
+        def _post_code(code, cookie=None):
+            corps = ("code=" + quote(code)).encode()
+            entetes = {"Content-Type": "application/x-www-form-urlencoded"}
+            if cookie:
+                entetes["Cookie"] = cookie
+            return http(port, "/lien/" + jeton_p, "POST", corps, entetes, session="",
+                        suivre_redirections=False)
+
+        # sans code : la page réclame le code et ne livre rien
+        st, page, _, _ = http(port, "/lien/" + jeton_p, session="")
+        check("sans code, la page réclame le code", st == 200 and b'name="code"' in page)
+        check("sans code, rien de la pièce n'est divulgué",
+              b"CONFORME" not in page and b"sha256" not in page.lower()
+              and "Minist\xc3\xa8re".encode("latin-1") not in page)
+        st, _, _, _ = http(port, "/lien/" + jeton_p + "/fichier", session="")
+        check("sans code, le fichier reste fermé (403)", st == 403, f"HTTP {st}")
+
+        # mauvais code
+        st, page, _, _ = _post_code("AAAA-AAAA-AAAA")
+        check("un mauvais code est refusé", st == 200 and "Code incorrect".encode() in page)
+        check("le refus dit combien d'essais demeurent", b"Il reste" in page)
+
+        # bon code, écrit autrement
+        bas = prot["code"].lower().replace("-", "")
+        st, _p, _t, cookie_brut = _post_code(bas)
+        check("le bon code est accepté, même sans tirets ni majuscules",
+              st == 303, f"HTTP {st}")
+        check("il pose un cookie limité à ce lien",
+              jeton_p in cookie_brut and "HttpOnly" in cookie_brut, cookie_brut[:60])
+
+        # avec le cookie, la page s'ouvre
+        nom_cookie = "keli_code_" + hashlib.sha256(jeton_p.encode()).hexdigest()[:12]
+        valeur = quote(prot["code"].replace("-", ""), safe="")
+        st, page, _, _ = http(port, "/lien/" + jeton_p, session="",
+                              extra_headers={"Cookie": f"{nom_cookie}={valeur}"})
+        check("avec le cookie, la page s'ouvre sans redemander le code",
+              st == 200 and b'name="code"' not in page, f"HTTP {st}")
+
+        # le journal des consultations
+        st, body, _, _ = http(port, f"/api/records/{doc_p}/liens", session=SESSIONS["marie"])
+        lignes = json.loads(body)["liens"]
+        celui = [l for l in lignes if l["id"] == prot["id"]][0]
+        check("la liste expose la protection et les essais restants",
+              celui["protection"] == "code" and isinstance(celui["essais_restants"], int),
+              f"{celui['protection']}, {celui['essais_restants']} essais")
+        check("le journal des consultations est consigné",
+              len(celui["journal"]) >= 1
+              and all("ip" in e and "at" in e for e in celui["journal"]),
+              f"{len(celui['journal'])} entrée(s)")
+        # la boucle locale s'affiche « poste local » ; la troncature se prouve
+        # sur une vraie adresse publique, en appelant la fonction
+        sys.path.insert(0, os.path.join(os.path.dirname(APP)))
+        import importlib.util as _iu
+        _sp = _iu.spec_from_file_location("keli_mod", APP)
+        _k = _iu.module_from_spec(_sp)
+        _sp.loader.exec_module(_k)
+        check("le journal ne conserve pas l'adresse du poste en clair",
+              all("127.0.0.1" not in e["ip"] for e in celui["journal"]),
+              ", ".join(e["ip"] for e in celui["journal"][:3]) or "vide")
+        check("l'adresse IP du journal est abrégée (loi 025-2023, art. 27)",
+              _k._court("196.201.12.47") == "196.201.12.0"
+              and _k._court("127.0.0.1") == "poste local"
+              and _k._court("") == "",
+              f"196.201.12.47 → {_k._court('196.201.12.47')}")
+
+        # verrouillage après dix essais ratés
+        for _ in range(10):
+            _post_code("ZZZZ-ZZZZ-ZZZZ")
+        st, page, _, _ = _post_code(prot["code"])
+        check("dix essais ratés verrouillent le lien, même avec le bon code",
+              "verrouill".encode() in page.lower(), f"HTTP {st}")
 
         print("\n=== VÉRIFICATION PUBLIQUE : LE CACHET FERME L'ÉNUMÉRATION ===")
         import hmac as _hmac, base64 as _b64
