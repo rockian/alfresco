@@ -42,6 +42,7 @@ import webdav
 import qrdecode
 import auth
 import mailbox
+import liens
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(APP_DIR, "static")
@@ -139,6 +140,32 @@ CREATE TABLE IF NOT EXISTS courriels (
     documents   TEXT NOT NULL DEFAULT '[]',   -- identifiants créés
     ignore      INTEGER NOT NULL DEFAULT 0,
     motif       TEXT
+);
+
+-- Liens permanents : le jeton n'est stocké que haché. Un lien déjà distribué
+-- reste valide après sauvegarde/restauration, mais un vol de la base ne
+-- permet pas de reconstruire les adresses qui circulent.
+CREATE TABLE IF NOT EXISTS liens (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    empreinte    TEXT NOT NULL UNIQUE,
+    record_id    INTEGER NOT NULL,
+    cree_le      TEXT NOT NULL,
+    cree_par     TEXT NOT NULL,
+    libelle      TEXT,
+    expire_le    INTEGER,
+    revoque_le   TEXT,
+    revoque_par  TEXT,
+    motif        TEXT,
+    consultations INTEGER NOT NULL DEFAULT 0,
+    derniere_le  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_liens_record ON liens(record_id);
+
+-- Clés locales (cachet des liens publics) : conservées avec la base pour que
+-- la sauvegarde d'un seul fichier suffise.
+CREATE TABLE IF NOT EXISTS secrets (
+    nom    TEXT PRIMARY KEY,
+    valeur TEXT NOT NULL
 );
 
 -- Taxonomie des pièces : l'administration choisit ses types, ses préfixes
@@ -1148,6 +1175,13 @@ class Handler(BaseHTTPRequestHandler):
                 if user is None:
                     return
                 return self._json(200, rec)
+            m = re.fullmatch(r"/api/records/(\d+)/liens", path)
+            if m:
+                with connect(self.db_path) as conn:
+                    rec = get_record(conn, int(m.group(1)))
+                    if self._require("lire", rec) is None:
+                        return
+                    return self._json(200, {"liens": liens.lister(conn, rec["id"])})
             m = re.fullmatch(r"/api/records/(\d+)/audit", path)
             if m:
                 with connect(self.db_path) as conn:
@@ -1178,6 +1212,30 @@ class Handler(BaseHTTPRequestHandler):
                            WHERE r.deleted=0 AND r.status IN ('recu','en_traitement','vise')
                            ORDER BY r.updated_at DESC LIMIT 50""").fetchall()
                     return self._json(200, {"documents": [dict(x) for x in rows]})
+            m = re.fullmatch(r"/api/records/(\d+)/liens", path)
+            if m:
+                user = self._require("viser")
+                if user is None:
+                    return
+                p = self._json_body()
+                with connect(self.db_path) as conn:
+                    rec = get_record(conn, int(m.group(1)))
+                    public = liens.peut_etre_public(rec)
+                    if p.get("public") and not public:
+                        return self._json(403, {"erreur":
+                            "seul un document « public » peut recevoir un lien ouvert ; "
+                            f"celui-ci est « {rec.get('classification')} »"})
+                    cree = liens.creer(conn, rec["id"], user["username"],
+                                       p.get("libelle", ""),
+                                       p.get("duree"))
+                    audit(conn, rec["id"], "lien_cree", user["username"],
+                          f"{'public' if public else 'consultation'} · {cree['url'][:60]}")
+                    conn.commit()
+                return self._json(201, {
+                    "id": cree["id"], "url": cree["url"], "jeton": cree["jeton"],
+                    "expire_le": cree["expire_le"], "public": public,
+                    "a_coller": liens.texte_a_coller(rec["reference"], cree["url"]),
+                })
             m = re.fullmatch(r"/api/records/(\d+)/visas", path)
             if m:
                 with connect(self.db_path) as conn:
@@ -1220,6 +1278,24 @@ class Handler(BaseHTTPRequestHandler):
                     pdf = parapheur.page_de_garde(record, verify_url(record))
                 return self._send(200, pdf, ctype="application/pdf", extra={
                     "Content-Disposition": f'inline; filename="garde-{rid}.pdf"'})
+            m = re.fullmatch(r"/lien/([A-Za-z0-9_-]{12,64})", path)
+            if m:
+                return self._page_lien(m.group(1))
+            m = re.fullmatch(r"/lien/([A-Za-z0-9_-]{12,64})/fichier", path)
+            if m:
+                return self._fichier_lien(m.group(1))
+            m = re.fullmatch(r"/document/(\d+)", path)
+            if m:
+                # lien interne : exige une session, contrairement à /lien/
+                rec = None
+                with connect(self.db_path) as conn:
+                    try:
+                        rec = get_record(conn, int(m.group(1)))
+                    except KeyError:
+                        return self._err(404, "document introuvable")
+                if self._require("lire", rec) is None:
+                    return
+                return self._page_lien_interne(rec)
             m = re.fullmatch(r"/verifier/(\d+)", path)
             if m:
                 return self._page_verification(int(m.group(1)))
@@ -1433,6 +1509,47 @@ class Handler(BaseHTTPRequestHandler):
                 with connect(self.db_path) as conn:
                     return self._json(201, add_visa(conn, int(m.group(1)), payload,
                                                     signature))
+            m = re.fullmatch(r"/api/records/(\d+)/liens", path)
+            if m:
+                user = self._require("viser")
+                if user is None:
+                    return
+                p = self._json_body()
+                with connect(self.db_path) as conn:
+                    rec = get_record(conn, int(m.group(1)))
+                    public = liens.peut_etre_public(rec)
+                    if p.get("public") and not public:
+                        return self._json(403, {"erreur":
+                            "seul un document « public » peut recevoir un lien ouvert ; "
+                            f"celui-ci est « {rec.get('classification')} »"})
+                    cree = liens.creer(conn, rec["id"], user["username"],
+                                       p.get("libelle", ""), p.get("duree"))
+                    audit(conn, rec["id"], "lien_cree", user["username"],
+                          f"{'public' if public else 'consultation'} · {cree['url'][:64]}")
+                    conn.commit()
+                return self._json(201, {
+                    "id": cree["id"], "url": cree["url"], "jeton": cree["jeton"],
+                    "expire_le": cree["expire_le"], "public": public,
+                    "a_coller": liens.texte_a_coller(rec["reference"], cree["url"]),
+                })
+            m = re.fullmatch(r"/api/liens/(\d+)/revoquer", path)
+            if m:
+                user = self._require("viser")
+                if user is None:
+                    return
+                p = self._json_body()
+                with connect(self.db_path) as conn:
+                    ligne = conn.execute("SELECT record_id FROM liens WHERE id=?",
+                                         (int(m.group(1)),)).fetchone()
+                    if not ligne:
+                        return self._err(404, "lien introuvable")
+                    fait = liens.revoquer(conn, int(m.group(1)), user["username"],
+                                          p.get("motif", ""))
+                    if fait:
+                        audit(conn, ligne["record_id"], "lien_revoque", user["username"],
+                              f"lien {m.group(1)} — {p.get('motif', '')[:80]}")
+                        conn.commit()
+                return self._json(200, {"revoque": fait})
             m = re.fullmatch(r"/api/records/(\d+)/transitions", path)
             if m:
                 # L'autorisation passe AVANT l'analyse du corps : un anonyme
@@ -1762,6 +1879,119 @@ class Handler(BaseHTTPRequestHandler):
                   f"/{src_folder}/{src_name} -> /{dst_folder}/{dst_name}")
             conn.commit()
         self._send(201, b"", ctype="text/plain")
+
+    def _page_lien(self, jeton: str):
+        """Page publique d'un lien permanent — cible d'une écriture comptable.
+
+        Elle ne dit que ce qu'un document publié doit dire : la référence, la
+        nature, l'état de la chaîne de validation, et l'empreinte du fichier.
+        Aucun nom de correspondant, aucune pièce confidentielle : un lien qui
+        circule ne doit pas divulguer plus que le document lui-même.
+        """
+        with connect(self.db_path) as conn:
+            lien = liens.resoudre(conn, jeton)
+            if not lien:
+                return self._page_lien_erreur(
+                    "Lien inconnu",
+                    "Cette adresse ne correspond à aucun lien actif. "
+                    "Vérifiez qu'elle a été recopiée intégralement.")
+            ok, motif = liens.valide(lien)
+            if not ok:
+                return self._page_lien_erreur("Lien désactivé", motif.capitalize() + ".")
+            try:
+                rec = get_record(conn, lien["record_id"])
+            except KeyError:
+                return self._page_lien_erreur(
+                    "Document supprimé",
+                    "Le document visé par ce lien a été supprimé du registre.")
+            if not liens.peut_etre_public(rec):
+                return self._page_lien_erreur(
+                    "Consultation réservée",
+                    "Ce document n'est pas public : ouvrez-le depuis l'application "
+                    "avec votre compte.")
+            visas = list_visas(conn, rec["id"])
+            blob = conn.execute("SELECT data FROM blobs WHERE record_id=?",
+                                (rec["id"],)).fetchone()
+            liens.noter_consultation(conn, lien["id"])
+            audit(conn, rec["id"], "lien_consulte", "public",
+                  f"consultation du lien {lien['id']}")
+
+        conforme = None
+        if blob:
+            conforme = hashlib.sha256(bytes(blob["data"])).hexdigest() == rec.get("sha256")
+        etat = "—" if conforme is None else ("CONFORME" if conforme else "ALTÉRÉ")
+        couleur = "#8fa89b" if conforme is None else ("#2fbf71" if conforme else "#e2584d")
+        vises = "".join(
+            f"<tr><td>{v['role']}</td><td>{v['at'][:10]}</td></tr>"
+            for v in visas) or "<tr><td colspan=2>Aucun visa.</td></tr>"
+        return self._send(200, f"""<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{rec.get('reference','')} — KELI</title>
+<style>body{{background:#0e1512;color:#e8f0ec;font:15px/1.6 system-ui,sans-serif;
+margin:0;padding:22px;max-width:700px}}.k{{background:#14201b;border:1px solid #22322a;
+border-radius:12px;padding:18px;margin-bottom:13px}}h1{{font-size:19px;margin:0 0 3px}}
+.tag{{color:#8fa89b;font-size:11.5px;letter-spacing:.06em}}.v{{font-size:21px;font-weight:700;
+color:{couleur}}}table{{width:100%;border-collapse:collapse;font-size:13px}}
+td{{padding:6px;border-bottom:1px solid #22322a}}
+a.b{{display:inline-block;margin-top:6px;padding:9px 14px;border-radius:8px;
+background:#2fbf71;color:#04140f;text-decoration:none;font-weight:600;font-size:13px}}
+code{{font-family:ui-monospace,monospace;font-size:11px;word-break:break-all;color:#8fa89b}}
+</style></head><body>
+<div class="k"><div class="tag">RÉPUBLIQUE GABONAISE — GESTION DOCUMENTAIRE</div>
+<h1>{rec.get('reference','')}</h1><div class="tag">{rec.get('title','')}</div></div>
+<div class="k"><div class="tag">PIÈCE</div>
+{rec.get('filename') or 'sans fichier joint'} · version {rec.get('version',1)}
+· {rec.get('size_bytes',0)} o</div>
+<div class="k"><div class="tag">INTÉGRITÉ</div><div class="v">{etat}</div>
+<code>{rec.get('sha256') or ''}</code></div>
+<div class="k"><div class="tag">CHAÎNE DE VALIDATION</div>
+<table>{vises}</table></div>
+<div class="k"><div class="tag">TÉLÉCHARGEMENT</div>
+<a class="b" href="/lien/{jeton}/fichier">Télécharger la pièce</a></div>
+</body></html>""".encode("utf-8"), ctype="text/html; charset=utf-8")
+
+    def _fichier_lien(self, jeton: str):
+        """Téléchargement via un lien permanent, mêmes règles que la page."""
+        with connect(self.db_path) as conn:
+            lien = liens.resoudre(conn, jeton)
+            if not lien:
+                return self._err(404, "lien inconnu")
+            ok, motif = liens.valide(lien)
+            if not ok:
+                return self._err(410, motif)
+            try:
+                rec = get_record(conn, lien["record_id"])
+            except KeyError:
+                return self._err(410, "document supprimé")
+            if not liens.peut_etre_public(rec):
+                return self._err(403, "document non public")
+            row = conn.execute("SELECT data FROM blobs WHERE record_id=?",
+                               (rec["id"],)).fetchone()
+            if not row:
+                return self._err(404, "aucun fichier attaché")
+            data = bytes(row["data"])
+            liens.noter_consultation(conn, lien["id"])
+            audit(conn, rec["id"], "lien_telecharge", "public",
+                  f"téléchargement via le lien {lien['id']}")
+        nom = (rec.get("filename") or "document").replace('"', "")
+        return self._send(200, data, ctype="application/octet-stream", extra={
+            "Content-Disposition": f'attachment; filename="{nom}"',
+            "X-Content-SHA256": rec.get("sha256") or ""})
+
+    def _page_lien_erreur(self, titre: str, message: str):
+        return self._send(404, f"""<!DOCTYPE html><html lang="fr"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{titre}</title><style>body{{background:#0e1512;color:#e8f0ec;
+font:15px/1.6 system-ui,sans-serif;margin:0;padding:40px 22px;max-width:600px}}
+h1{{font-size:19px;color:#e2584d}}p{{color:#8fa89b}}</style></head><body>
+<h1>{titre}</h1><p>{message}</p></body></html>""".encode("utf-8"),
+                          ctype="text/html; charset=utf-8")
+
+    def _page_lien_interne(self, rec: dict):
+        """Même page, mais pour un document non public : session exigée en amont."""
+        return self._page_lien_erreur(
+            rec.get("reference", "Document"),
+            "Document consultable depuis l'application.")
 
     def _page_verification(self, record_id: int):
         """Page publique cible du QR : prouve l'authenticité d'un document."""

@@ -32,6 +32,7 @@ Choix assumés :
 from __future__ import annotations
 
 import hashlib
+import base64
 import hmac
 import json
 import os
@@ -294,6 +295,35 @@ def sceller_heritage(conn: sqlite3.Connection) -> dict | None:
                  (None, "heritage_scelle", "systeme", at, detail, prev, h2))
     conn.commit()
     return {"entrees": total, "empreinte": empreinte}
+
+
+def cle_cachet(conn: sqlite3.Connection) -> bytes:
+    """Clé de cachet des liens publics, tirée une fois par base.
+
+    Conservée dans la table `secrets` : la sauvegarde d'un seul fichier suffit
+    donc à préserver les liens déjà distribués. Elle n'a pas à être connue des
+    agents — seule la vérification s'en sert.
+    """
+    row = conn.execute("SELECT valeur FROM secrets WHERE nom='cachet'").fetchone()
+    if row:
+        return bytes.fromhex(row["valeur"])
+    valeur = secrets.token_bytes(32)
+    conn.execute("INSERT OR IGNORE INTO secrets(nom, valeur) VALUES ('cachet', ?)",
+                 (valeur.hex(),))
+    conn.commit()
+    row = conn.execute("SELECT valeur FROM secrets WHERE nom='cachet'").fetchone()
+    return bytes.fromhex(row["valeur"])
+
+
+def cachet_reference(reference: str, cle: bytes) -> str:
+    """Cachet court d'une référence : 8 caractères base32, lisible à l'oral.
+
+    Il sert à deux choses : empêcher d'énumérer les références séquentielles
+    de documents publics, et permettre à un vérificateur de contrôler une
+    page sans base de données — le cachet se recalcule à partir de la clé.
+    """
+    brut = hmac.new(cle, ("ref:" + (reference or "")).encode(), hashlib.sha256).digest()
+    return base64.b32encode(brut)[:8].decode().lower()
 
 
 def verify_chain(conn: sqlite3.Connection) -> dict:

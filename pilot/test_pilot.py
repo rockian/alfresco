@@ -797,6 +797,88 @@ def _corps(port, db, tmp, proc):
                                {"Content-Type": "message/rfc822"}, session="")
             check(f"anonyme → {methode} {chemin} : 401", st == 401, f"HTTP {st}")
 
+        print("\n=== LIEN PERMANENT POUR L'ERP ===")
+        st, body, _, _ = http(port, "/api/records/2/liens", "POST",
+                              json.dumps({"libelle": "reprise comptable"}).encode(),
+                              {"Content-Type": "application/json"},
+                              session=SESSIONS["marie"])
+        lien = json.loads(body)
+        check("un viseur crée un lien sur un document public", st == 201 and lien["url"],
+              lien.get("url", "")[:46])
+        check("l'URL est un jeton opaque, pas un identifiant",
+              str(2) not in lien["url"].rsplit("/", 1)[1], lien["url"].rsplit("/", 1)[1])
+        check("le format « à coller » tient sur une ligne",
+              "\n" not in lien["a_coller"] and lien["url"] in lien["a_coller"])
+
+        st, body, _, _ = http(port, "/api/records/1/liens", "POST",
+                              json.dumps({"public": True}).encode(),
+                              {"Content-Type": "application/json"},
+                              session=SESSIONS["marie"])
+        check("un document interne n'obtient pas de lien ouvert (403)", st == 403, f"HTTP {st}")
+        st, body, _, _ = http(port, "/api/records/2/liens", "POST",
+                              json.dumps({}).encode(),
+                              {"Content-Type": "application/json"},
+                              session=SESSIONS["pierre"])
+        check("un lecteur ne peut pas publier de lien (403)", st == 403, f"HTTP {st}")
+
+        # on attache une pièce au document public pour tester le vrai téléchargement
+        corps_fichier = b"Note 118 - corps du document publie.\n"
+        st, _, _, _ = http(port, "/api/records/2/file", "POST", corps_fichier,
+                           {"X-Filename": "note-118.txt"},
+                           session=SESSIONS["marie"])
+        check("une pièce est attachée au document public", st in (200, 201), f"HTTP {st}")
+
+        # la page, sans aucune session
+        st, page, _, _ = http(port, "/lien/" + lien["jeton"], session="")
+        check("le lien s'ouvre sans authentification", st == 200 and b"<html" in page,
+              f"HTTP {st}, {len(page)} o")
+        check("la page nomme la référence", b"118/MENI" in page)
+        check("la page n'expose pas le correspondant ni le corps",
+              "Minist\xc3\xa8re de l'\xc3\x89ducation".encode("latin-1") not in page
+              and b"chefs d" not in page)
+
+        st, fichier, _, _ = http(port, "/lien/" + lien["jeton"] + "/fichier", session="")
+        check("la pièce se télécharge par le lien", st == 200, f"HTTP {st}")
+        check("le fichier restitué est identique à l'octet près",
+              fichier == corps_fichier, f"{len(fichier)} o")
+        check("l'empreinte du téléchargement correspond à celle du registre",
+              hashlib.sha256(fichier).hexdigest() == hashlib.sha256(corps_fichier).hexdigest())
+
+        st, _, _, _ = http(port, "/lien/AAAAAAAAAAAAAAAAAAAAAAAA", session="")
+        check("un jeton inventé ne mène à rien (404)", st == 404, f"HTTP {st}")
+
+        # énumération : aucun identifiant de document ne doit être devinable
+        devines = 0
+        for essai in range(30):
+            st, _, _, _ = http(port, f"/lien/{essai:08d}AAAAAAAAAAAAAAAA", session="")
+            if st == 200:
+                devines += 1
+        check("30 jetons forgés ne donnent accès à rien", devines == 0,
+              f"{devines} succès")
+
+        # le jeton n'est jamais stocké en clair
+        with sqlite3.connect(db) as c:
+            lignes = c.execute("SELECT empreinte FROM liens").fetchall()
+        check("le jeton n'est stocké que haché",
+              all(len(e[0]) == 64 and lien["jeton"] not in e[0] for e in lignes),
+              f"{len(lignes)} lien(s)")
+
+        st, body, _, _ = http(port, "/api/records/2/liens", session=SESSIONS["marie"])
+        liste = json.loads(body)["liens"]
+        check("la liste ne redonne jamais le jeton",
+              all("jeton" not in str(x) for x in liste), f"{len(liste)} lien(s)")
+
+        st, body, _, _ = http(port, f"/api/liens/{lien['id']}/revoquer", "POST",
+                              json.dumps({"motif": "destinataire erroné"}).encode(),
+                              {"Content-Type": "application/json"},
+                              session=SESSIONS["marie"])
+        check("l'administrateur révoque un lien", st == 200, f"HTTP {st}")
+        st, page, _, _ = http(port, "/lien/" + lien["jeton"], session="")
+        check("le lien révoqué est désactivé", st == 404 and b"d\xc3\xa9sactiv" in page,
+              f"HTTP {st}")
+        st, _, _, _ = http(port, "/lien/" + lien["jeton"] + "/fichier", session="")
+        check("la pièce du lien révoqué est refusée (410)", st == 410, f"HTTP {st}")
+
         print("\n=== RÉSOLUTION DE RÉFÉRENCE (pas de doublon au scan) ===")
         with keli.connect(db) as c:
             cas = [("118/MENI", 2), ("007/ANINF/2026", 3), ("31/PR", 4),

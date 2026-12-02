@@ -30,6 +30,8 @@ ROUTES = [
     ("GET", "/api/stats"), ("GET", "/api/sync?since=1970-01-01T00:00:00Z"),
     ("GET", "/api/users"), ("GET", "/api/sessions"), ("GET", "/api/audit/verifier"),
     ("GET", "/api/courriels"), ("GET", "/api/types"),
+    ("GET", "/api/records/1/liens"), ("POST", "/api/records/1/liens"),
+    ("POST", "/api/liens/1/revoquer"),
     ("POST", "/api/records"), ("POST", "/api/records/1/file"),
     ("POST", "/api/records/1/visas"), ("POST", "/api/records/1/transitions"),
     ("POST", "/api/users"), ("POST", "/api/courriels"),
@@ -80,6 +82,9 @@ for methode, chemin in ROUTES:
     print(f"  {'✓' if ok else '✗'} {methode:8} {chemin:42} → {st}")
 
 print("\n=== ROUTES PUBLIQUES (par nécessité) ===")
+for chemin in ["/lien/AAAAAAAAAAAAAAAAAAAAAAAA", "/document/1"]:
+    st, _ = appel("GET", chemin)
+    print(f"  {'✓' if st in (404, 403, 200) else '✗'} GET      {chemin:46} → {st}")
 for chemin in sorted(PUBLIQUES):
     methode = "POST" if chemin.endswith(("login", "logout")) else "GET"
     st, _ = appel(methode, chemin)
