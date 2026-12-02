@@ -1,6 +1,6 @@
 <!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Les accusés — écran d'administration</title><style>:root{
+<title>Les accusés — file de reprise</title><style>:root{
   --bg:#0e1512; --panel:#14201b; --line:#22322a; --ink:#e8f0ec; --muted:#8fa89b;
   --acc:#2fbf71; --acc2:#f2b705; --dang:#e2584d;
   --mono:ui-monospace,SFMono-Regular,Menlo,monospace;
@@ -59,6 +59,7 @@ label input,label select,label textarea{margin-top:5px;color:var(--ink)}
 /* La trace de l'accusé, sur la fiche. Verte quand il est parti, ambre quand
    il a été retenu (c'est normal pour un automate), rouge quand le relais a
    échoué — là, il y a quelque chose à réparer. */
+.case{display:flex;align-items:center;gap:8px;font-size:13px}
 .accuses{margin-top:10px;display:flex;flex-direction:column;gap:4px}
 .accuse{font-size:11px;font-family:var(--mono);padding:4px 8px;border-radius:7px;
   border:1px solid var(--line);color:var(--muted)}
@@ -153,15 +154,15 @@ footer{text-align:center;color:var(--muted);font-size:11.5px;padding:18px 12px 2
   justify-content:center;border-radius:50%;background:var(--bg);
   border:1px solid var(--line);color:var(--muted)}
 .chaine .etape.fait{color:var(--acc2);border-color:#2a4437}
-.chaine .etape.fait i{background:var(--acc);border-color:var(--acc);color:#06120c}
+.chaine .etape.fait i,.chaine .etape.courant i{background:var(--acc);
+  border-color:var(--acc);color:#06120c}
 .chaine .etape.courant{color:var(--acc);border-color:var(--acc);
   background:rgba(47,191,113,.10);font-weight:600}
-.chaine .etape.courant i{background:var(--acc);border-color:var(--acc);
-  color:#06120c;animation:pouls 1.8s ease-in-out infinite}
+.chaine .etape.courant i{animation:pouls 1.8s ease-in-out infinite}
 .chaine .etape.a_venir{opacity:.55}
-.chaine .etape.hors{color:var(--danger, #e2584d);border-color:#5a2a26;opacity:.9}
 .chaine .fleche{color:#33483d;font-size:10px}
 .chaine.rejete .etape.hors i{background:#e2584d;border-color:#e2584d;color:#1a0b09}
+.chaine .etape.hors{color:var(--dang);border-color:#5a2a26;opacity:.9}
 .chaine .attente{width:100%;margin-top:5px;color:var(--muted);font-size:10.5px;
   font-style:italic}
 @keyframes pouls{0%,100%{opacity:1}50%{opacity:.55}}
@@ -177,21 +178,34 @@ padding:24px;max-width:640px;margin:0 auto}
 h1{font-size:19px;margin:0 0 4px}.sous{color:#8fa89b;font-size:13px;margin:0 0 20px}
 .card{background:#14201b;border:1px solid #22322a;border-radius:12px;padding:16px}
 h2{font-size:16px;margin:0 0 8px}
-label{display:flex;align-items:center;gap:8px;font-size:13px}
 </style></head><body>
-<h1>Accusés de réception — administration</h1>
-<p class="sous">Rendu réel, sur la base de démonstration où aucun relais n'est réglé.</p>
+<h1>Accusés de réception — avec la file de reprise</h1>
+<p class="sous">Rendu réel du CSS de l'application, sur un état de file représentatif.</p>
 <div class="card">
   <h2>Accusés de réception</h2>
   <p class="hint">L'accusé part dès qu'une pièce est enregistrée. Un répondeur, une liste
   de diffusion, une adresse <code>no-reply@</code> n'en reçoivent jamais : c'est ainsi
   qu'on évite les boucles qui finissent en liste noire.</p>
-  <div class="etat-courrier inactif"><span class="pastille"></span>
-    <span>relais non configuré (KELI_SMTP_HOTE)</span></div>
-  <div class="actions" style="margin-top:12px">
-    <label><input type="checkbox" checked> Envoyer les accusés</label>
+  <div class="etat-courrier actif"><span class="pastille"></span>
+    <span>smtp.exemple.ga:587 · starttls · authentifié · depuis contrats@ged.entreprise.ga</span></div>
+  <div class="actions">
+    <label class="case"><input type="checkbox" checked> Envoyer les accusés</label>
     <button type="button">Actualiser</button>
   </div>
-  <div class="hint" style="margin-top:8px">2 non tentés</div>
+  <div class="hint">12 envoyés · 3 retenus · 2 en échec</div>
+  <div class="hint">2 en échec · 1 à reprendre · 4 essais (5/60/360/1440 min)</div>
+  <div class="actions">
+    <button type="button">Reprendre la file maintenant</button>
+  </div>
+</div>
+<div class="card" style="margin-top:14px">
+  <h2>Ce que la file fait, et ne fait pas</h2>
+  <p class="hint" style="margin:0">
+  <b>Repris :</b> relais muet, réseau coupé, mot de passe changé — à 5 min, 1 h, 6 h, 24 h.<br>
+  <b>Pas repris :</b> adresse invalide, domaine réservé, serveur sans STARTTLS : ce qui ne
+  peut pas guérir ne se retente pas.<br>
+  <b>Débloqué :</b> régler le relais remet la file à « dû maintenant ». Vérifié : 55 s,
+  sans aucune action.
+  </p>
 </div>
 </body></html>
