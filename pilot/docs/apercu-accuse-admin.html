@@ -1,0 +1,197 @@
+<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Les accusés — écran d'administration</title><style>:root{
+  --bg:#0e1512; --panel:#14201b; --line:#22322a; --ink:#e8f0ec; --muted:#8fa89b;
+  --acc:#2fbf71; --acc2:#f2b705; --dang:#e2584d;
+  --mono:ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  -webkit-text-size-adjust:100%}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;
+  padding:14px 16px;border-bottom:1px solid var(--line);background:var(--panel);
+  position:sticky;top:0;z-index:9}
+.brand{display:flex;align-items:center;gap:10px}
+.logo{font-size:26px;color:var(--acc)}
+h1{margin:0;font-size:20px;letter-spacing:.14em}
+.tag{margin:0;color:var(--muted);font-size:11px}
+.net{font-size:12px;color:var(--acc2);border:1px solid var(--line);
+  padding:4px 8px;border-radius:999px;white-space:nowrap}
+.tabs{display:flex;overflow-x:auto;border-bottom:1px solid var(--line);background:var(--panel)}
+.tab{flex:1 0 auto;background:none;border:0;border-bottom:2px solid transparent;
+  color:var(--muted);padding:12px 14px;font-size:14px;cursor:pointer}
+.tab.active{color:var(--ink);border-bottom-color:var(--acc)}
+main{padding:16px;max-width:900px;margin:0 auto}
+.panel{display:none}
+.panel.active{display:block}
+.searchbar{display:flex;gap:8px;flex-wrap:wrap}
+input,select,textarea,button{font:inherit}
+input,select,textarea{background:var(--bg);border:1px solid var(--line);color:var(--ink);
+  padding:10px;border-radius:8px;width:100%}
+input[type=search]{flex:1 1 220px}
+select{flex:0 0 140px;width:auto}
+button{background:var(--acc);color:#04150c;border:0;padding:10px 16px;border-radius:8px;
+  font-weight:600;cursor:pointer}
+button:active{transform:translateY(1px)}
+button.ghost{background:none;border:1px solid var(--line);color:var(--ink);font-weight:400}
+.hint{color:var(--muted);font-size:12.5px;margin:10px 0}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+  padding:14px;margin:0 0 16px}
+.card h2{font-size:15px;margin:0 0 10px;letter-spacing:.03em}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:10px}
+label{display:block;font-size:12.5px;color:var(--muted);margin-bottom:10px}
+label input,label select,label textarea{margin-top:5px;color:var(--ink)}
+.msg{font-size:13px;color:var(--acc);min-height:18px;margin:8px 0 0}
+.msg.err{color:var(--dang)}
+.doc{border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:10px;
+  background:var(--panel)}
+.doc h3{margin:0 0 6px;font-size:15px}
+.doc .ref{font-family:var(--mono);font-size:11.5px;color:var(--acc2)}
+.doc .meta{font-size:12px;color:var(--muted);display:flex;gap:10px;flex-wrap:wrap;margin-top:6px}
+.doc .extrait{font-size:13px;color:#c3d7cc;margin-top:8px}
+.doc mark{background:rgba(242,183,5,.25);color:var(--acc2);border-radius:3px;padding:0 2px}
+.badge{font-size:11px;padding:2px 7px;border-radius:999px;border:1px solid var(--line);
+  color:var(--muted)}
+.badge.confidentiel{border-color:var(--dang);color:var(--dang)}
+.badge.public{border-color:var(--acc);color:var(--acc)}
+.badge.status{background:#1b2b23;color:var(--ink);border-color:#2c4436}
+/* La trace de l'accusé, sur la fiche. Verte quand il est parti, ambre quand
+   il a été retenu (c'est normal pour un automate), rouge quand le relais a
+   échoué — là, il y a quelque chose à réparer. */
+.accuses{margin-top:10px;display:flex;flex-direction:column;gap:4px}
+.accuse{font-size:11px;font-family:var(--mono);padding:4px 8px;border-radius:7px;
+  border:1px solid var(--line);color:var(--muted)}
+.accuse b{font-weight:600}
+.accuse.envoye{color:var(--acc);border-color:rgba(46,190,112,.3);background:rgba(46,190,112,.06)}
+.accuse.refuse,.accuse.desactive{color:var(--acc2);border-color:rgba(242,183,5,.28);
+  background:rgba(242,183,5,.06)}
+.accuse.echec{color:var(--dang);border-color:rgba(214,69,69,.3);background:rgba(214,69,69,.06)}
+.accuse .pourquoi{opacity:.85}
+
+/* Ce que la machine a lu de la pièce. Trois couleurs, une seule idée :
+   vert = cherchable, ambre = pas encore, rouge = a échoué. Un gris neutre
+   pour « sans texte » : ce n'est pas une faute, un plan ou une photo n'ont
+   rien à lire. */
+.texte-lu,.texte-attente,.texte-echec,.texte-vide{font-size:10.5px;
+  padding:1px 6px;border-radius:999px}
+.texte-lu{letter-spacing:.02em;color:var(--acc);border:1px solid rgba(46,190,112,.35);
+  background:rgba(46,190,112,.08)}
+.texte-attente{color:var(--acc2);border:1px solid rgba(242,183,5,.35);
+  background:rgba(242,183,5,.08)}
+.texte-echec{color:var(--dang);border:1px solid rgba(214,69,69,.35);
+  background:rgba(214,69,69,.08)}
+.texte-vide{color:var(--muted);border:1px solid var(--line)}
+.actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.actions button{font-size:12px;padding:6px 10px;background:#1d3a2a;color:var(--acc)}
+.statgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:10px;margin-bottom:18px}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}
+.stat b{display:block;font-size:24px;line-height:1.1}
+.stat span{font-size:11.5px;color:var(--muted)}
+.mono{font-family:var(--mono);font-size:11.5px;white-space:pre-wrap;word-break:break-all;
+  background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;
+  min-height:20px;color:var(--muted);margin:8px 0 0}
+footer{text-align:center;color:var(--muted);font-size:11.5px;padding:18px 12px 26px;
+  border-top:1px solid var(--line);margin-top:18px}
+@media (max-width:520px){
+  main{padding:12px}
+  .tabs .tab{padding:11px 10px;font-size:13px}
+  .statgrid{grid-template-columns:repeat(2,1fr)}
+}
+.doc.selected{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc) inset}
+.xgrid{display:flex;flex-direction:column;gap:8px}
+.xrow{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.xrow b{display:block;font-size:11.5px;color:var(--muted);margin-bottom:4px;
+  text-transform:uppercase;letter-spacing:.05em}
+.xrow code{font-family:var(--mono);font-size:12px;color:var(--acc);word-break:break-all}
+.branch{font-family:var(--mono);font-size:12.5px;color:var(--ink);padding:4px 0;
+  border-bottom:1px solid var(--line)}
+
+/* ── Lien permanent pour l'ERP ─────────────────────────────── */
+.lien-erp{margin-top:10px;padding-top:10px;border-top:1px dashed var(--line)}
+.btn-lien{background:transparent;border:1px solid var(--line);color:var(--acc2);
+  border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer;
+  font-family:inherit;transition:border-color .15s,color .15s}
+.btn-lien:hover:not(:disabled){border-color:var(--acc);color:var(--acc)}
+.btn-lien:disabled{opacity:.5;cursor:wait}
+.lien-sortie{display:block;margin-top:8px;font-size:12px;color:var(--muted)}
+.lien-sortie code.url-lien{display:block;font-family:var(--mono);font-size:12px;
+  color:var(--ink);background:var(--bg);border:1px solid var(--line);
+  border-radius:6px;padding:7px 9px;margin-bottom:6px;
+  word-break:break-all;user-select:all}
+.btn-copier{background:var(--acc);color:#06120c;border:0;border-radius:6px;
+  padding:5px 12px;font-size:12px;font-family:inherit;font-weight:600;
+  cursor:pointer;margin-right:8px}
+.btn-copier:hover{filter:brightness(1.1)}
+.note-lien{display:block;margin-top:7px;line-height:1.45;font-size:11.5px;
+  color:var(--muted)}
+
+/* ── Code d'accès d'un lien protégé ─────────────────────────── */
+.code-lien{display:flex;align-items:center;gap:9px;flex-wrap:wrap;
+  background:var(--bg);border:1px solid var(--line);border-radius:6px;
+  padding:8px 10px;margin-bottom:6px}
+.tag-code{font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;
+  color:var(--muted)}
+.code-valeur{font-family:var(--mono);font-size:15px;font-weight:700;
+  color:var(--acc);letter-spacing:.09em;user-select:all}
+.note-journal{margin-top:7px;display:block;font-size:11.5px}
+.voir-journal{color:var(--acc2);text-decoration:none;border-bottom:1px dotted var(--acc2)}
+.voir-journal:hover{color:var(--acc)}
+.journal-lien{margin:6px 0 0;padding-left:16px;font-size:11.5px;color:var(--muted);
+  list-style:none}
+.journal-lien li{font-family:var(--mono);font-size:11px;padding:2px 0;
+  border-bottom:1px solid var(--line)}
+
+/* ── Le circuit de validation, dessiné ───────────────────────── */
+.chaine{display:flex;align-items:center;gap:4px;flex-wrap:wrap;
+  margin:9px 0 2px;font-size:10.5px;line-height:1}
+.chaine .etape{display:inline-flex;align-items:center;gap:4px;
+  padding:4px 7px;border-radius:20px;border:1px solid var(--line);
+  color:var(--muted);white-space:nowrap}
+.chaine .etape i{font-style:normal;font-size:9px;font-weight:700;
+  width:13px;height:13px;display:inline-flex;align-items:center;
+  justify-content:center;border-radius:50%;background:var(--bg);
+  border:1px solid var(--line);color:var(--muted)}
+.chaine .etape.fait{color:var(--acc2);border-color:#2a4437}
+.chaine .etape.fait i{background:var(--acc);border-color:var(--acc);color:#06120c}
+.chaine .etape.courant{color:var(--acc);border-color:var(--acc);
+  background:rgba(47,191,113,.10);font-weight:600}
+.chaine .etape.courant i{background:var(--acc);border-color:var(--acc);
+  color:#06120c;animation:pouls 1.8s ease-in-out infinite}
+.chaine .etape.a_venir{opacity:.55}
+.chaine .etape.hors{color:var(--danger, #e2584d);border-color:#5a2a26;opacity:.9}
+.chaine .fleche{color:#33483d;font-size:10px}
+.chaine.rejete .etape.hors i{background:#e2584d;border-color:#e2584d;color:#1a0b09}
+.chaine .attente{width:100%;margin-top:5px;color:var(--muted);font-size:10.5px;
+  font-style:italic}
+@keyframes pouls{0%,100%{opacity:1}50%{opacity:.55}}
+@media (max-width:520px){
+  .chaine{gap:3px;font-size:9.5px}
+  .chaine .etape{padding:3px 5px}
+  .chaine .etape i{width:11px;height:11px;font-size:8px}
+  .chaine .fleche{display:none}
+}
+
+body{background:#0e1512;color:#e8f0ec;font:15px/1.5 system-ui,sans-serif;
+padding:24px;max-width:640px;margin:0 auto}
+h1{font-size:19px;margin:0 0 4px}.sous{color:#8fa89b;font-size:13px;margin:0 0 20px}
+.card{background:#14201b;border:1px solid #22322a;border-radius:12px;padding:16px}
+h2{font-size:16px;margin:0 0 8px}
+label{display:flex;align-items:center;gap:8px;font-size:13px}
+</style></head><body>
+<h1>Accusés de réception — administration</h1>
+<p class="sous">Rendu réel, sur la base de démonstration où aucun relais n'est réglé.</p>
+<div class="card">
+  <h2>Accusés de réception</h2>
+  <p class="hint">L'accusé part dès qu'une pièce est enregistrée. Un répondeur, une liste
+  de diffusion, une adresse <code>no-reply@</code> n'en reçoivent jamais : c'est ainsi
+  qu'on évite les boucles qui finissent en liste noire.</p>
+  <div class="etat-courrier inactif"><span class="pastille"></span>
+    <span>relais non configuré (KELI_SMTP_HOTE)</span></div>
+  <div class="actions" style="margin-top:12px">
+    <label><input type="checkbox" checked> Envoyer les accusés</label>
+    <button type="button">Actualiser</button>
+  </div>
+  <div class="hint" style="margin-top:8px">2 non tentés</div>
+</div>
+</body></html>
