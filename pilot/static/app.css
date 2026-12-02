@@ -97,3 +97,19 @@ footer{text-align:center;color:var(--muted);font-size:11.5px;padding:18px 12px 2
 .btn-copier:hover{filter:brightness(1.1)}
 .note-lien{display:block;margin-top:7px;line-height:1.45;font-size:11.5px;
   color:var(--muted)}
+
+/* ── Code d'accès d'un lien protégé ─────────────────────────── */
+.code-lien{display:flex;align-items:center;gap:9px;flex-wrap:wrap;
+  background:var(--bg);border:1px solid var(--line);border-radius:6px;
+  padding:8px 10px;margin-bottom:6px}
+.tag-code{font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;
+  color:var(--muted)}
+.code-valeur{font-family:var(--mono);font-size:15px;font-weight:700;
+  color:var(--acc);letter-spacing:.09em;user-select:all}
+.note-journal{margin-top:7px;display:block;font-size:11.5px}
+.voir-journal{color:var(--acc2);text-decoration:none;border-bottom:1px dotted var(--acc2)}
+.voir-journal:hover{color:var(--acc)}
+.journal-lien{margin:6px 0 0;padding-left:16px;font-size:11.5px;color:var(--muted);
+  list-style:none}
+.journal-lien li{font-family:var(--mono);font-size:11px;padding:2px 0;
+  border-bottom:1px solid var(--line)}

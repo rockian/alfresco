@@ -993,6 +993,10 @@ def _corps(port, db, tmp, proc):
         check("sans code, rien de la pièce n'est divulgué",
               b"CONFORME" not in page and b"sha256" not in page.lower()
               and "Minist\xc3\xa8re".encode("latin-1") not in page)
+        # la page doit nommer la pièce par son intitulé, pas par une référence
+        # interne (KELI-2026-000009 ne dit rien à un fournisseur)
+        check("la page nomme la pièce par son intitulé",
+              "Facture fournisseur".encode() in page, f"HTTP {st}")
         st, _, _, _ = http(port, "/lien/" + jeton_p + "/fichier", session="")
         check("sans code, le fichier reste fermé (403)", st == 403, f"HTTP {st}")
 

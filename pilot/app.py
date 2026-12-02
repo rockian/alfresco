@@ -2084,8 +2084,8 @@ button{{width:100%;background:#2fbf71;color:#04140f;border:0;border-radius:8px;
 padding:12px;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer}}
 .ref{{font-family:ui-monospace,monospace;font-size:12px;color:#8fa89b}}</style></head><body>
 <div class="k"><div class="tag">RÉPUBLIQUE GABONAISE — GESTION DOCUMENTAIRE</div>
-<h1>{e(rec.get('reference'))}</h1>
-<div class="ref">{e(rec.get('title'))}</div></div>
+<h1>{e(rec.get('title') or rec.get('reference'))}</h1>
+<div class="ref">{e(rec.get('reference'))}</div></div>
 <div class="k"><div class="tag">PIÈCE PROTÉGÉE</div>
 <p style="color:{'#e2584d' if rouge else '#c3d7cc'}">{e(message)}</p>
 <form method="POST" action="/lien/{e(jeton)}">

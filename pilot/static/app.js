@@ -86,55 +86,85 @@ const docCard = (d, extrait) => `
   </article>`;
 
 /* ── Lien permanent pour l'ERP ───────────────────────────────
-   Un lien ouvert n'a de sens que sur un document public ; ailleurs on
-   propose le lien interne, qui exige une session. Le geste est réservé
-   aux viseurs : c'est le serveur qui tranche, l'affichage ne fait que
-   ne pas proposer l'impossible. */
+   Deux formes, décidées par le serveur :
+
+     document public  → un lien ouvert : rien à saisir, c'est ce qui convient
+                        à une circulaire ou à un arrêté ;
+     tout le reste    → un lien protégé par un code : l'adresse circule
+                        (sauvegardes, journaux du proxy, exports Sage), mais
+                        elle seule n'ouvre rien.
+
+   Le geste est réservé aux viseurs ; c'est le serveur qui tranche, et
+   l'affichage ne fait que ne pas proposer l'impossible. */
 const actionLien = (d) => {
   if ((window.KELI_NIVEAU ?? 0) < 2) return '';
   return `<div class="lien-erp">
-      <button class="btn-lien" data-id="${d.id}" data-public="${d.classification === 'public' ? 1 : 0}">
-        🔗 Lien pour l'ERP</button>
+      <button class="btn-lien" data-id="${d.id}">🔗 Lien pour l'ERP</button>
       <span class="lien-sortie"></span>
     </div>`;
+};
+
+/* Copie dans le presse-papiers, avec repli par sélection : en http (et non
+   https), l'API clipboard est refusée par le navigateur. */
+const copier = async (texte, el) => {
+  try {
+    await navigator.clipboard.writeText(texte);
+    el.textContent = 'Copié';
+  } catch (_) {
+    const plage = document.createRange();
+    plage.selectNodeContents(el.previousElementSibling);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(plage);
+    el.textContent = 'Sélectionné — Ctrl+C';
+  }
 };
 
 document.addEventListener('click', async (ev) => {
   const btn = ev.target.closest('.btn-lien');
   if (!btn) return;
   const sortie = btn.parentElement.querySelector('.lien-sortie');
-  if (!btn.dataset.public) {
-    sortie.innerHTML = '<em>Document non public : utilisez le lien interne ' +
-      '<code>/document/' + btn.dataset.id + '</code>, qui exige une session.</em>';
-    return;
-  }
   btn.disabled = true;
+  sortie.innerHTML = '<em>Création du lien…</em>';
   try {
     const r = await api(`/api/records/${btn.dataset.id}/liens`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ libelle: 'lien ERP' }),
     });
-    const url = r.url;
-    sortie.innerHTML =
-      '<code class="url-lien">' + esc(url) + '</code>' +
-      '<button class="btn-copier">Copier</button>' +
-      '<span class="note-lien">Collez cette adresse dans le champ pièce jointe ' +
-      'de l\'écriture Sage ou SAP. Elle reste valable après un renommage.</span>';
-    sortie.querySelector('.btn-copier').addEventListener('click', async (e) => {
-      try {
-        await navigator.clipboard.writeText(url);
-        e.target.textContent = 'Copié';
-      } catch (_) {
-        // clipboard refusé (http, permissions) : on sélectionne le texte
-        const c = sortie.querySelector('.url-lien');
-        const plage = document.createRange();
-        plage.selectNodeContents(c);
-        const sel = window.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(plage);
-        e.target.textContent = 'Sélectionné — Ctrl+C';
-      }
+    const protege = r.protection === 'code';
+    let html =
+      '<code class="url-lien">' + esc(r.url) + '</code>' +
+      '<button class="btn-copier" data-quoi="url">Copier l\'adresse</button>';
+    if (protege) {
+      html += '<div class="code-lien"><span class="tag-code">Code d\'accès</span>' +
+        '<code class="code-valeur">' + esc(r.code) + '</code>' +
+        '<button class="btn-copier" data-quoi="code">Copier</button></div>' +
+        '<span class="note-lien">Transmettez l\'adresse <b>et</b> ce code au ' +
+        'destinataire : il ne s\'affiche qu\'une fois, et sans lui la pièce ' +
+        'reste fermée. Dix erreurs verrouillent le lien — il faudra en refaire un.</span>';
+    } else {
+      html += '<span class="note-lien">Collez cette adresse dans le champ pièce ' +
+        'jointe de l\'écriture Sage ou SAP. Elle reste valable après un ' +
+        'renommage ou un reclassement.</span>';
+    }
+    html += '<span class="note-journal">' +
+      '<a href="#" class="voir-journal">Voir les consultations</a></span>';
+    sortie.innerHTML = html;
+    sortie.querySelectorAll('.btn-copier').forEach((b) => {
+      b.addEventListener('click', () =>
+        copier(b.dataset.quoi === 'code' ? r.code : r.url, b));
+    });
+    sortie.querySelector('.voir-journal').addEventListener('click', async (e) => {
+      e.preventDefault();
+      const j = await api(`/api/records/${btn.dataset.id}/liens`);
+      const ligne = (j.liens || []).find((l) => l.id === r.id) || { journal: [] };
+      const entrees = (ligne.journal || []);
+      e.target.parentElement.innerHTML = entrees.length
+        ? '<b>Consultations</b><ul class="journal-lien">' + entrees.map((c) =>
+            `<li>${esc(c.at.slice(0, 16).replace('T', ' '))} · ${esc(c.ip)} · ${esc(c.acteur)}</li>`
+          ).join('') + '</ul>'
+        : '<em>Aucune consultation pour l\'instant.</em>';
     });
   } catch (err) {
     sortie.innerHTML = '<em>' + esc(err.message || 'lien impossible') + '</em>';

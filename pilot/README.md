@@ -49,6 +49,7 @@ Python 3.9+ et sa bibliothèque standard suffisent (SQLite FTS5 est compilé ave
 | **Lien permanent pour l'ERP** : créer, lister | `POST` `GET /api/records/{id}/liens` |
 | Révocation d'un lien (avec motif, tracée) | `POST /api/liens/{id}/revoquer` |
 | Page publique du lien, pièce téléchargeable | `GET /lien/{jeton}` · `/lien/{jeton}/fichier` |
+| Saisie du code d'un lien protégé (formulaire) | `POST /lien/{jeton}` |
 | **WebDAV** : lister, déposer, déplacer | `PROPFIND` `PUT` `GET` `MOVE` `MKCOL` `DELETE` |
 | Arborescence + état du dossier surveillé | `GET /api/arborescence` |
 | **Rattachement par QR** (scan entrant) | automatique à l'ingestion |
@@ -478,12 +479,62 @@ le travail que la GED prétend supprimer. `DUREE_DEFAUT` vaut donc `None` ;
 `DUREE_MAX` (10 ans) borne ce qu'un appelant peut demander, pas ce qui est
 accordé.
 
-**Elle n'ouvre que ce qui est public.** Un lien ouvert n'est délivré que pour
-un document `public` ; la demande sur un document interne répond 403 avec un
-message qui propose l'autre voie. Un courrier nominatif, une facture, un
-dossier du personnel n'ont pas à être lisibles par quiconque recopie une
-adresse. Pour ceux-là, `/document/{id}` reste disponible mais exige une
-session.
+**Elle n'ouvre que ce qu'elle doit ouvrir.** Deux formes, décidées par la
+classification du document :
+
+| Document | Lien délivré | Ce qu'il faut pour lire la pièce |
+|---|---|---|
+| `public` | ouvert | l'adresse seule — c'est ce qui convient à une circulaire |
+| `interne`, `confidentiel` | protégé par un code | l'adresse **et** un code de 12 caractères |
+
+Le lien ouvert est réservé aux documents publics parce qu'une adresse collée
+dans un courriel est, de fait, une publication. Mais c'est une facture, un
+courrier nominatif, un marché qu'on colle dans une écriture comptable — jamais
+une circulaire. Refuser le lien à ces pièces privait d'usage le geste même
+pour lequel il avait été demandé.
+
+### Le lien protégé
+
+Un document non public reçoit une adresse **et** un code :
+
+```text
+KELI-2026-000009 — https://ged.example.ga/lien/w3kSuD0HcTQUWlefbWWPo8y1 · code 2R5J-5E95-CC62
+```
+
+Le code fait douze caractères en trois groupes de quatre. Son alphabet exclut
+`0`, `O`, `1`, `I` et `L` : un code se dicte au téléphone, et `0`/`O` s'y
+confondent. Il n'est affiché qu'une fois, au moment de la création, et stocké
+en **scrypt** — comme un mot de passe, parce que c'est un secret de la même
+nature : douze caractères tirés au hasard, mais un espace assez petit pour
+qu'une empreinte SHA-256 simple se casse hors ligne.
+
+Pourquoi un code, alors que l'adresse est déjà longue et aléatoire ? Parce que
+l'adresse circule : elle finit dans les sauvegardes du serveur, dans les
+journaux du proxy, dans les exports du logiciel comptable, dans une
+restauration de base. Un jeton seul rendrait la pièce lisible à quiconque met
+la main sur l'un de ces fichiers. Le code, lui, ne circule pas avec l'adresse :
+il se transmet par un autre canal — de vive voix, par courriel séparé.
+
+**Il se saisit une fois.** Un cookie `HttpOnly` limité au chemin du lien
+retient le code trente jours. Assez pour saisir une série d'écritures, trop peu
+pour le poste partagé d'un service — et le cookie ne vaut que pour ce lien-là.
+
+**Dix essais ratés le verrouillent, définitivement.** Même le bon code ne le
+rouvre plus : il faut en émettre un autre. C'est brutal, et c'est voulu : sans
+plafond, un code de douze caractères reste attaquable par un script patient.
+
+### Le journal des consultations
+
+Un compteur ne dit pas d'où l'on a ouvert une pièce comptable. Chaque
+consultation — date, adresse abrégée, mode (`public`, `code`) — est consignée
+dans la table `lien_consultations` et consultable depuis la fiche, par le
+lien « Voir les consultations ».
+
+L'adresse est tronquée à la consignation : `196.201.12.47` devient
+`196.201.12.0`, et une boucle locale s'écrit « poste local ». Le journal doit
+permettre de distinguer « consultation depuis le bureau » de « consultation
+depuis l'étranger », pas d'identifier un poste — une adresse IP complète est
+une donnée personnelle au sens de la loi 025-2023 (art. 27).
 
 ### La page que voit le destinataire
 

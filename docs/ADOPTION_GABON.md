@@ -249,7 +249,7 @@ personnalisation promise, c'est la zone 3.
 
 ### 5.2 Ce que le prototype démontre (mesuré, pas promis)
 
-Résultats de `python3 pilot/test_pilot.py` — **174 vérifications, 174 réussies** — et de
+Résultats de `python3 pilot/test_pilot.py` — **194 vérifications, 194 réussies** — et de
 `python3 pilot/test_imap.py` — **21 vérifications** :
 
 | Propriété | Mesure |
@@ -301,10 +301,14 @@ Fonctions couvertes par le prototype :
 - **synchronisation différentielle** par curseur pour les liaisons VSAT/3G ;
 - **lien permanent pour l'ERP** : un bouton copie une adresse stable — `Référence — URL` — que
   le comptable colle dans le champ pièce jointe de son écriture Sage ou SAP, sans plugin ni
-  intégration. L'adresse survit au renommage et au reclassement, se révoque avec motif, ne
-  donne accès qu'aux documents publics, et sa page publique affiche la chaîne de validation,
-  l'état d'intégrité et la pièce. C'est le point où la GED cesse d'être un outil de plus pour
-  devenir une couche dans ce que les agents utilisent déjà.
+  intégration. L'adresse survit au renommage et au reclassement, se révoque avec motif, et sa
+  page publique affiche la chaîne de validation, l'état d'intégrité et la pièce. Les documents
+  publics s'ouvrent d'un clic ; les pièces comptables, courriers nominatifs et marchés
+  reçoivent un lien **protégé par un code** de douze caractères, remis une fois et stocké en
+  scrypt : l'adresse circule, le code se transmet par un autre canal. Dix essais ratés
+  verrouillent le lien. C'est le point où la GED cesse d'être un outil de plus pour devenir une
+  couche dans ce que les agents utilisent déjà — et c'est la réponse à la question qu'un
+  comptable pose toujours au premier jour : « où je colle le justificatif dans Sage ? »
 
 ### 5.3 Ce qu'il ne fait pas (et qu'il ne faut pas lui demander)
 
