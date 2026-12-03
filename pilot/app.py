@@ -45,6 +45,7 @@ import webdav
 import qrdecode
 import agent
 import auth
+import echeances
 import llm
 import mailbox
 import liens
@@ -345,6 +346,32 @@ def init_db(db_path: str) -> None:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_records_ocr ON records(ocr_etat)")
             conn.commit()
             print("[keli] migration : suivi du texte extrait ajouté")
+        # migration : délais et date d'entrée dans l'état
+        if "entree_etat_le" not in rcols:
+            # `updated_at` change à chaque modification : une pièce bloquée
+            # depuis trois mois paraît fraîche dès qu'on lui applique un champ.
+            # On mesure donc l'ancienneté de l'ÉTAT, pas de la fiche.
+            conn.execute("ALTER TABLE records ADD COLUMN entree_etat_le TEXT")
+            # pour les pièces existantes, le mieux qu'on sache est la dernière
+            # modification : ce n'est pas exact, mais c'est daté, et le contrôle
+            # dira « approximatif » au lieu de mentir
+            conn.execute("UPDATE records SET entree_etat_le=updated_at "
+                         "WHERE entree_etat_le IS NULL")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_records_entree "
+                         "ON records(entree_etat_le)")
+            print("[keli] migration : date d'entrée dans l'état ajoutée")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS delais (
+                   type_code  TEXT PRIMARY KEY,
+                   jours      INTEGER NOT NULL,
+                   modifie_le TEXT,
+                   modifie_par TEXT)""")
+        # le délai de chaque type, avec les valeurs de départ : un réglage
+        # qu'on doit faire avant de pouvoir mesurer ne se fait jamais
+        for code, jours, _motif in echeances.DELAIS_DEFAUT:
+            conn.execute("INSERT OR IGNORE INTO delais(type_code, jours) VALUES (?,?)",
+                         (code, jours))
+        conn.commit()
         # migration : champs lus par le greffier (référence officielle, montant)
         rcols = {r["name"] for r in conn.execute("PRAGMA table_info(records)")}
         if "empreinte_texte" not in rcols:
@@ -448,6 +475,9 @@ def create_record(conn: sqlite3.Connection, payload: dict) -> dict:
     if not payload.get("reference"):
         conn.execute("UPDATE records SET reference=? WHERE id=?",
                      (prochaine_reference(conn, payload.get("doc_type", "courrier")), rid))
+    # la pièce entre dans son état à l'instant du dépôt : c'est cette date,
+    # pas `updated_at`, qui mesurera le retard
+    conn.execute("UPDATE records SET entree_etat_le=? WHERE id=?", (ts, rid))
     # règle d'héritage : le type choisit le dossier, l'agent ne le choisit pas
     if not payload.get("folder_path"):
         conn.execute("UPDATE records SET folder_path=? WHERE id=? AND folder_path=''",
@@ -635,8 +665,10 @@ def transition(conn: sqlite3.Connection, record_id: int, target: str,
     current = row["status"]
     if target not in TRANSITIONS.get(current, []):
         raise ValueError(f"transition invalide : {current} → {target}")
-    conn.execute("UPDATE records SET status=?, updated_at=?, version=version+1 WHERE id=?",
-                 (target, now_iso(), record_id))
+    at = now_iso()
+    conn.execute("UPDATE records SET status=?, updated_at=?, entree_etat_le=?, "
+                 "version=version+1 WHERE id=?",
+                 (target, at, at, record_id))
     audit(conn, record_id, f"transition:{current}->{target}", actor, comment)
     conn.commit()
     return get_record(conn, record_id)
@@ -683,8 +715,9 @@ def add_visa(conn: sqlite3.Connection, record_id: int, payload: dict,
 
     # le signataire fait avancer le circuit vers « signé »
     if role == "signataire" and record["status"] == "vise":
-        conn.execute("UPDATE records SET status='signe', updated_at=?, version=version+1 "
-                     "WHERE id=?", (at, record_id))
+        conn.execute("UPDATE records SET status='signe', updated_at=?, "
+                     "entree_etat_le=?, version=version+1 WHERE id=?",
+                     (at, at, record_id))
         audit(conn, record_id, "transition:vise->signe", audit_actor,
               "visa du signataire")
     conn.commit()
@@ -1740,6 +1773,38 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 with connect(self.db_path) as conn:
                     return self._json(200, stats(conn))
+            if path == "/api/echeances":
+                # Ce que le bureau d'ordre doit voir en ouvrant l'écran :
+                # ce qui est en retard, ce qui va l'être, et pourquoi.
+                if self._require("rechercher") is None:
+                    return
+                with connect(self.db_path) as conn:
+                    c = echeances.controle(conn)
+                    return self._json(200, {
+                        "aujourdhui": c["aujourdhui"],
+                        "delais": c["delais"],
+                        "attentes": echeances.ATTENTES,
+                        "en_retard": [self._ligne_echeance(x) for x in c["depassees"]],
+                        "echeance_proche": [self._ligne_echeance(x) for x in c["imminentes"]],
+                        "sans_date": len(c["inconnues"]),
+                    })
+            if path == "/api/a-traiter":
+                if self._require("rechercher") is None:
+                    return
+                # la file de travail ne montre que ce que l'appelant a le
+                # droit de lire : un cloisonnement qui ne s'applique pas à la
+                # file de travail n'est pas un cloisonnement, c'est un menu
+                user = self._current_user()
+                avec_droit = {c for c, r in auth.CLASS_RANK.items()
+                              if r <= auth.CLASS_RANK[auth.max_classification(user)]}
+                limite = min(100, max(1, int((qs.get("limite") or ["20"])[0])))
+                with connect(self.db_path) as conn:
+                    f = echeances.a_traiter(conn, limite=200)
+                    vues = [x for x in f["file"] if x["classification"] in avec_droit]
+                    return self._json(200, {
+                        "file": vues[:limite], "total": f["total"],
+                        "visibles": len(vues), "maintenant": f["maintenant"],
+                    })
             if path == "/api/search":
                 user = self._require("rechercher")
                 if user is None:
@@ -2148,6 +2213,20 @@ class Handler(BaseHTTPRequestHandler):
                           f"{u['username']} ({u['role']}/{u['classification']})")
                     conn.commit()
                 return self._json(201, u)
+            if path == "/api/echeances/delais":
+                # Régler un délai change ce qui est « en retard » : c'est un
+                # acte d'administration, pas une préférence d'affichage.
+                user = self._require("administrer")
+                if user is None:
+                    return
+                p = self._json_body()
+                delais = p.get("delais")
+                if not isinstance(delais, dict) or not delais:
+                    return self._err(400, "envoyez {delais: {type: jours}}")
+                with connect(self.db_path) as conn:
+                    r = echeances.enregistrer_delais(conn, delais, user["username"],
+                                                     audit=audit)
+                    return self._json(200, r)
             if path == "/api/types":
                 user = self._require("administrer")
                 if user is None:
@@ -2477,6 +2556,26 @@ class Handler(BaseHTTPRequestHandler):
             self._json(403, {"erreur": f"droits insuffisants pour « {action} »"})
             return None
         return user
+
+    @staticmethod
+    def _ligne_echeance(x: dict) -> dict:
+        """Ce qu'un écran d'échéances a besoin de savoir, et rien de plus.
+
+        Pas de `body` : la liste sert à décider quoi ouvrir, pas à lire la
+        pièce. Transporter le texte entier multiplierait le poids de la page
+        par la taille du dossier.
+        """
+        c = x.get("controle") or {}
+        return {"id": x.get("id"), "reference": x.get("reference"),
+                "title": x.get("title"), "doc_type": x.get("doc_type"),
+                "status": x.get("status"),
+                "classification": x.get("classification"),
+                "correspondent": x.get("correspondent"),
+                "owner": x.get("owner"),
+                "attente": x.get("attente", ""),
+                "jours": c.get("jours"), "delai": c.get("delai"),
+                "reste": c.get("reste"), "etat": c.get("etat"),
+                "entree_etat_le": x.get("entree_etat_le")}
 
     def _actor(self) -> str:
         """Nom porté au journal : TOUJOURS l'utilisateur authentifié."""
@@ -3141,14 +3240,26 @@ def seed(db_path: str, demo: bool) -> None:
              "Le projet de loi de finances pour l'exercice 2027 est transmis pour examen. "
              "Le budget du numérique progresse fortement."),
         ]
-        for ref, title, dtype, direction, corr, ddate, classif, body in exemples:
+        # Les pièces de démonstration ont des âges choisis pour montrer les
+        # TROIS états du contrôle, sinon deux écrans sur trois restent vides :
+        #   0 j  → à jour
+        #  13 j  → échéance proche (courrier, délai 15 : il reste 2 jours —
+        #          c'est le cas où l'on peut encore agir, et celui qu'un
+        #          tableau qui ne parle que de retards ne montre jamais)
+        #  41 j  → dépassé
+        ages = [0, 13, 22, 3, 41, 58]
+        for rang, (ref, title, dtype, direction, corr, ddate, classif, body) in \
+                enumerate(exemples):
             ts = now_iso()
+            entre = (datetime.utcnow() - timedelta(days=ages[rang % len(ages)])
+                     ).strftime("%Y-%m-%dT%H:%M:%SZ")
             cur = conn.execute(
                 """INSERT INTO records(reference,title,doc_type,direction,correspondent,
-                        doc_date,classification,status,owner,tags,body,updated_at,version)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)""",
+                        doc_date,classification,status,owner,tags,body,updated_at,version,
+                        entree_etat_le)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,?)""",
                 (ref, title, dtype, direction, corr, ddate, classif,
-                 "recu", "agent.demo", "gabon,administration", body, ts),
+                 "recu", "agent.demo", "gabon,administration", body, ts, entre),
             )
             audit(conn, cur.lastrowid, "creation", "jeu-demo", title)
         conn.commit()

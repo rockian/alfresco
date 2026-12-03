@@ -45,6 +45,9 @@ ROUTES = [
     # actes distincts, et tous deux doivent exiger une identité
     ("GET", "/api/agent"), ("GET", "/api/records/1/propositions"),
     ("POST", "/api/records/1/propositions"),
+    # les échéances : lire le contrôle, et régler les délais (admin seul)
+    ("GET", "/api/echeances"), ("GET", "/api/a-traiter"),
+    ("POST", "/api/echeances/delais"),
     ("DELETE", "/api/records/1"),
     ("PROPFIND", "/dav/"), ("PUT", "/dav/Courrier%20Arriv%C3%A9e/x.txt"),
     ("MKCOL", "/dav/Courrier%20Arriv%C3%A9e/nouveau"),

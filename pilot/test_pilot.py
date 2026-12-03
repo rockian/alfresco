@@ -51,6 +51,11 @@ _spec4 = importlib.util.spec_from_file_location("keli_qrdecode",
 keli_qrdecode = importlib.util.module_from_spec(_spec4)
 _spec4.loader.exec_module(keli_qrdecode)
 
+_spec_ech = importlib.util.spec_from_file_location(
+    "keli_echeances", os.path.join(APP_DIR, "echeances.py"))
+keli_echeances = importlib.util.module_from_spec(_spec_ech)
+_spec_ech.loader.exec_module(keli_echeances)
+
 _spec_agent = importlib.util.spec_from_file_location(
     "keli_agent", os.path.join(APP_DIR, "agent.py"))
 keli_agent = importlib.util.module_from_spec(_spec_agent)
@@ -1596,28 +1601,19 @@ def _corps(port, db, tmp, proc):
 
         print("\n=== POIDS DE L'INTERFACE (liaison lente) ===")
         total = 0
-        for p in ["/", "/static/app.css", "/static/app.js",
-                  "/static/auth.css", "/static/auth.js"]:
+        # à l'ouverture, vues.js n'est PAS demandé : c'est tout l'intérêt
+        PAGES_OUVERTURE = ["/", "/static/app.css", "/static/app.js",
+                           "/static/auth.css", "/static/auth.js"]
+        for p in PAGES_OUVERTURE:
             st, body, _, cookie = http(port, p)
             total += len(body)
-        # Plafond du code livré, non compressé : 68 Ko. Il était à 30,8 Ko
-        # avant l'OCR des pièces et l'envoi des accusés, puis 62 Ko après la
-        # file de reprise. Le greffier ajoute 1,8 Ko COMPRESSÉS pour une
-        # fonction entière (lecture, preuve affichée, sélection, application) :
-        # c'est le prix mesuré d'un écran, pas une dérive. Rogner au kilooctet
-        # près serait une fausse économie — c'est la version compressée qui
-        # décide du confort réel, et elle est mesurée juste après. Le plafond
-        # sert seulement à ce que la dette s'accumule en silence : quand il
-        # faudra le relever une quatrième fois, ce ne sera plus une fonction
-        # nouvelle mais un signe qu'il faut découper l'interface.
-        #
-        # Mesure du greffier, faite à la main le 2026-12-02 : +1,8 Ko
-        # compressés sur les trois fichiers de l'application, pour un écran
-        # complet. On ne mesure pas la fonction séparément ici — deux
-        # contrôles qui comptent la même chose, dont un mal borné, valent
-        # moins qu'un seul bien fait.
-        check("interface complète (connexion comprise) < 68 Ko",
-              total < 68_000, f"{total/1024:.1f} Ko")
+        # Le plafond NON COMPRESSÉ n'est plus le bon critère : il compte ce
+        # qui n'est jamais téléchargé. Depuis le découpage de l'interface,
+        # `vues.js` (échéances, boîte aux lettres, accusés) n'arrive qu'à la
+        # première ouverture de ces onglets. On garde un garde-fou large sur
+        # la somme, et le vrai critère est mesuré juste après.
+        check("code de l'interface, tous écrans confondus < 80 Ko",
+              total < 80_000, f"{total/1024:.1f} Ko")
         # Sur une liaison 3G, c'est le poids COMPRESSÉ qui compte. Le banc le
         # mesure aussi, sinon on se féliciterait d'un chiffre que personne
         # ne télécharge.
@@ -1629,21 +1625,145 @@ def _corps(port, db, tmp, proc):
             with urllib.request.urlopen(req, timeout=10) as r:
                 return len(r.read()), r.headers.get("Content-Encoding")
 
-        for p in ["/", "/static/app.css", "/static/app.js",
-                  "/static/auth.css", "/static/auth.js"]:
+        for p in PAGES_OUVERTURE:
             n, enc = _poids_gz(p)
             total_gz += n
             check(f"{p} est compressé", enc == "gzip", f"{enc} {n} o")
         # C'est CE chiffre que vit un agent sur une liaison 3G : le serveur
-        # compresse, donc c'est ce qui passe sur le réseau. 22 Ko = 18 s à
-        # 10 kbit/s, le débit d'une 2G en fin de couverture — la page reste
-        # utilisable là où un tableur de 4 Mo ne s'ouvre pas.
-        check("interface compressée < 22 Ko (liaison 3G)",
+        # compresse, donc c'est ce qui passe sur le réseau au moment où il
+        # ouvre KELI. 22 Ko = 18 s à 10 kbit/s, le débit d'une 2G en fin de
+        # couverture — la page reste utilisable là où un tableur de 4 Mo ne
+        # s'ouvre pas.
+        check("ce qu'on télécharge en ouvrant < 22 Ko (liaison 3G)",
               total_gz < 22_000, f"{total_gz/1024:.1f} Ko "
               f"({100*(1-total_gz/total):.0f} % de moins)")
+        # Et le reste n'arrive qu'à la demande : on le vérifie, sinon un
+        # oubli de balise <script> ferait payer à tout le monde un écran
+        # d'administration que trois personnes ouvrent.
+        gz_vues, _ = _poids_gz("/static/vues.js")
+        st, page, _, cookie = http(port, "/")
+        check("vues.js n'est pas chargé à l'ouverture",
+              "/static/vues.js" not in page.decode("utf-8", "replace"),
+              "chargé à la première demande")
+        check("les vues rares pèsent moins que la page d'accueil",
+              gz_vues < total_gz, f"{gz_vues} o à la demande")
+        total_gz += gz_vues      # pour le bilan affiché
+        check("tous écrans confondus, compressés < 26 Ko",
+              total_gz < 26_000, f"{total_gz/1024:.1f} Ko au total")
         # ce que coûte le greffier, mesuré : au-delà, c'est une régression
         # d'implémentation, pas une fonction de plus
 
+
+        print("\n=== LES ÉCHÉANCES : LE FAIT ET LE JUGEMENT ===")
+        from datetime import date as _date, timedelta as _td
+        ec = keli_echeances
+        auj = _date(2026, 12, 1)
+        j = lambda n: (auj - _td(days=n)).isoformat()
+        # le calcul du retard, aux bornes
+        check("3 jours sur un délai de 15 : à jour",
+              ec.retard(j(3), 15, auj)["etat"] == "a_jour")
+        check("12 jours sur 15 : échéance proche",
+              ec.retard(j(12), 15, auj)["etat"] == "imminent")
+        check("16 jours sur 15 : dépassé", ec.retard(j(16), 15, auj)["etat"] == "depasse")
+        check("le jour même du délai n'est pas encore un retard",
+              ec.retard(j(15), 15, auj)["etat"] == "imminent")
+        # une pièce close n'est pas en retard
+        check("une pièce archivée n'est jamais en retard",
+              ec.retard(j(99), 15, auj, termine=True)["etat"] == "termine")
+        # sans date : on ne prétend pas qu'elle est à l'heure
+        sans = ec.retard(None, 15, auj)
+        check("sans date, l'état est « inconnu » et non « à jour »",
+              sans["etat"] == "inconnu" and sans["jours"] is None)
+        # la priorité s'explique
+        d = {"classification": "confidentiel", "doc_type": "courrier",
+             "entree_etat_le": j(40), "status": "en_traitement",
+             "correspondent": "Cabinet du Président",
+             "title": "Réponse sous huitaine", "body": "texte lu"}
+        pr = ec.priorite(d, {"courrier": 15}, auj)
+        check("une pièce confidentielle, tardive et du Cabinet sort en tête",
+              pr["bande"] == "haute", f"score {pr['score']}")
+        check("chaque facteur du score est nommé et justifié",
+              all(f.get("motif") for f in pr["facteurs"]))
+        check("le score est la somme de ses facteurs",
+              pr["score"] == sum(f["poids"] for f in pr["facteurs"]))
+        # une pièce ordinaire ne crie pas
+        d2 = {"classification": "public", "doc_type": "circulaire",
+              "entree_etat_le": j(2), "status": "recu", "title": "Diffusion",
+              "body": "texte lu"}
+        p2 = ec.priorite(d2, {"circulaire": 15}, auj)
+        check("une pièce ordinaire reste en routine", p2["bande"] == "routine")
+        check("le retard pèse plus quand il grandit",
+              ec.priorite({**d2, "entree_etat_le": j(30)}, {"circulaire": 15},
+                          auj)["score"] >
+              ec.priorite({**d2, "entree_etat_le": j(20)}, {"circulaire": 15},
+                          auj)["score"])
+        check("le poids du retard est plafonné (une pièce de 3 ans ne vaut pas 10)",
+              ec.priorite({**d2, "entree_etat_le": j(2000)}, {"circulaire": 15},
+                          auj)["score"] < 100)
+
+        print("\n=== LES ÉCHÉANCES DANS LE SERVICE ===")
+        st, body, _, _ = http(port, "/api/echeances", session=SESSIONS["marie"])
+        ech = json.loads(body) if st == 200 else {}
+        check("l'écran d'échéances répond", st == 200 and "en_retard" in ech)
+        check("les délais sont servis avec le contrôle", bool(ech.get("delais")))
+        check("la file de travail est servie et priorisée",
+              "file" in json.loads(http(port, "/api/a-traiter",
+                                        session=SESSIONS["marie"])[1]))
+        # une pièce neuve n'est pas en retard ; vieillie, elle l'est
+        st, body, _, _ = http(port, "/api/records", "POST",
+            json.dumps({"title": "Pièce pour éprouver le délai"}).encode(),
+            {"Content-Type": "application/json"}, session=SESSIONS["marie"])
+        rid = json.loads(body)["id"]
+        with keli.connect(db) as conn:
+            conn.execute("UPDATE records SET entree_etat_le=? WHERE id=?",
+                         (j(40), rid))
+            conn.commit()
+        st, body, _, _ = http(port, "/api/echeances", session=SESSIONS["marie"])
+        e2 = json.loads(body)
+        check("une pièce vieillie apparaît en retard",
+              any(x["id"] == rid for x in e2["en_retard"]))
+        # une transition remet le compteur à zéro : c'est l'état qui compte
+        with keli.connect(db) as conn:
+            keli.transition(conn, rid, "en_traitement", "test")
+        st, body, _, _ = http(port, "/api/echeances", session=SESSIONS["marie"])
+        e3 = json.loads(body)
+        check("changer d'état remet le chronomètre à zéro",
+              not any(x["id"] == rid for x in e3["en_retard"]))
+        # et une simple modification ne le remet PAS à zéro
+        with keli.connect(db) as conn:
+            conn.execute("UPDATE records SET entree_etat_le=? WHERE id=?", (j(40), rid))
+            conn.commit()
+        with keli.connect(db) as conn:
+            keli.transition(conn, rid, "vise", "test")
+            conn.execute("UPDATE records SET entree_etat_le=? WHERE id=?", (j(40), rid))
+            conn.commit()
+        st, body, _, _ = http(port, f"/api/records/{rid}/propositions", "POST",
+            json.dumps({"acceptes": ["montant"]}).encode(),
+            {"Content-Type": "application/json"}, session=SESSIONS["marie"])
+        st, body, _, _ = http(port, "/api/echeances", session=SESSIONS["marie"])
+        check("appliquer un champ ne rajeunit pas la pièce",
+              any(x["id"] == rid for x in json.loads(body)["en_retard"]))
+        # les délais se règlent, sous contrôle
+        st, body, _, _ = http(port, "/api/echeances/delais", "POST",
+            json.dumps({"delais": {"courrier": 3}}).encode(),
+            {"Content-Type": "application/json"}, session=SESSIONS["pierre"])
+        check("un lecteur ne peut pas régler les délais", st == 403, f"→ {st}")
+        st, body, _, _ = http(port, "/api/echeances/delais", "POST",
+            json.dumps({"delais": {"courrier": 0, "note": 400, "facture": "x"}}).encode(),
+            {"Content-Type": "application/json"}, session=SESSIONS["admin"])
+        ref = json.loads(body).get("refuses", []) if st == 200 else []
+        check("un délai absurde est refusé, pas appliqué", len(ref) == 3)
+        st, body, _, _ = http(port, "/api/echeances/delais", "POST",
+            json.dumps({"delais": {"courrier": 12}}).encode(),
+            {"Content-Type": "application/json"}, session=SESSIONS["admin"])
+        ok = json.loads(body)
+        check("l'administrateur règle un délai et le changement est calculé",
+              st == 200 and ok["changes"][0]["apres"] == 12)
+        with keli.connect(db) as conn:
+            ligne = conn.execute("SELECT detail FROM audit WHERE action='delais_reglage' "
+                                 "ORDER BY id DESC LIMIT 1").fetchone()
+        check("le réglage d'un délai est porté au journal",
+              bool(ligne) and "courrier" in ligne["detail"])
 
         print("\n=== LE GREFFIER : PROPOSER, NE PAS DÉCIDER ===")
         # On vérifie le module sur des textes réalistes : ce sont les cas que

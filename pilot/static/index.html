@@ -20,6 +20,7 @@
 </header>
 
 <nav class="tabs" role="tablist">
+  <button class="tab" data-tab="echeances" role="tab" id="tab-echeances">Échéances</button>
   <button class="tab active" data-tab="recherche" role="tab">Rechercher</button>
   <button class="tab" data-tab="depot" role="tab">Déposer</button>
   <button class="tab" data-tab="parapheur" role="tab">Parapheur</button>
@@ -31,6 +32,32 @@
 </nav>
 
 <main>
+  <!-- ÉCHÉANCES : ce qui attend quelqu'un, et depuis quand.
+       C'est le premier écran du matin : il ne demande rien, il montre. -->
+  <section id="echeances" class="panel">
+    <div class="card">
+      <h2>Ce qui attend quelqu'un</h2>
+      <p class="hint" id="ech-resume">Chargement…</p>
+      <div id="ech-retard" class="ech-bloc"></div>
+      <div id="ech-proche" class="ech-bloc"></div>
+    </div>
+    <div class="card">
+      <h2>La file de travail</h2>
+      <p class="hint">Classée par priorité. Chaque score s'explique par ses
+        facteurs : un chef de service qui n'est pas d'accord corrige un
+        facteur, il ne jette pas le tableau.</p>
+      <div id="ech-file"></div>
+    </div>
+    <div class="card" id="ech-delais-carte" hidden>
+      <h2>Les délais, réglés par l'administration</h2>
+      <p class="hint">Ce ne sont pas des constantes du logiciel : une demande
+        d'agrément et un marché ne se traitent pas dans le même temps. Changer
+        un délai change ce qui est « en retard » — l'opération est tracée.</p>
+      <div id="ech-delais"></div>
+      <p id="ech-delais-msg" class="msg"></p>
+    </div>
+  </section>
+
   <!-- RECHERCHE -->
   <section id="recherche" class="panel active">
     <form id="search-form" class="searchbar" autocomplete="off">

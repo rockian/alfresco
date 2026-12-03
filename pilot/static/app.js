@@ -10,6 +10,22 @@ const LABEL = { recu: 'Reçu', en_traitement: 'En traitement', vise: 'Visé',
 /* ── Session : l'identité vient du serveur, pas du client ── */
 initialiserSession().then((u) => { appliquerDroits(u); }).catch(() => {});
 
+/* Chargement à la demande, une seule fois, et sans mystère en cas d'échec :
+   si vues.js ne se charge pas, l'onglet le dit au lieu de rester vide. */
+const chargerVues = (ensuite) => {
+  if (window.KELI_VUES) { ensuite(); return; }
+  const s = document.createElement('script');
+  s.src = '/static/vues.js';
+  s.onload = () => { window.KELI_VUES = true; ensuite(); };
+  s.onerror = () => {
+    const zone = document.querySelector('.panel.active');
+    if (zone) zone.insertAdjacentHTML('afterbegin',
+      '<p class="msg err">Écran indisponible : le module n\'a pas pu être chargé. ' +
+      'Vérifiez la connexion, puis rouvrez l\'onglet.</p>');
+  };
+  document.body.appendChild(s);
+};
+
 /* ── Onglets ─────────────────────────────────────────────── */
 document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => {
   document.querySelectorAll('.tab').forEach((x) => x.classList.remove('active'));
@@ -19,9 +35,14 @@ document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () 
   if (t.dataset.tab === 'tableau') loadDashboard();
   if (t.dataset.tab === 'parapheur') loadParapheur();
   if (t.dataset.tab === 'reseau') loadReseau();
-  if (t.dataset.tab === 'courrier') loadCourrier();
+  // les vues rares vivent dans vues.js, chargé à la première demande. Sans
+  // cela, l'agent qui ouvre KELI le matin télécharge aussi l'écran de
+  // configuration SMTP — sur une 3G, c'est du temps qu'il n'a pas.
+  if (t.dataset.tab === 'echeances') chargerVues(() => loadEcheances());
+  if (t.dataset.tab === 'courrier') chargerVues(() => loadCourrier());
   if (t.dataset.tab === 'taxonomie') loadTaxonomie();
 }));
+
 
 const api = async (path, opts = {}) => {
   const r = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts));
@@ -513,151 +534,6 @@ async function loadDashboard() {
     }));
   } catch (e) { $('#record-list').innerHTML = '<p class="msg err">' + esc(e.message) + '</p>'; }
 }
-
-/* ── Boîte aux lettres ───────────────────────────────────── */
-async function loadCourrier() {
-  const boite = $('#courrier-etat');
-  const texte = $('#courrier-texte');
-  try {
-    const d = await api('/api/courriels');
-    loadAccuses();
-    const b = d.boite || {};
-    if (b.active) {
-      boite.className = 'etat-courrier actif';
-      texte.textContent = 'Relève active sur ' + b.hote + ' / ' + b.dossier +
-        ' · ' + b.messages + ' message(s), ' + b.documents + ' document(s)';
-    } else {
-      boite.className = 'etat-courrier inactif';
-      texte.textContent = b.message || 'Relève non configurée — import .eml disponible';
-    }
-    if (b.dernier_erreur) texte.textContent += ' · dernier incident : ' + b.dernier_erreur;
-
-    const recents = d.recents || [];
-    $('#courrier-liste').innerHTML = recents.length ? recents.map((c) =>
-      '<div class="courriel' + (c.ignore ? ' ignore' : '') + '">' +
-        '<div class="courriel-exp">' + esc(c.expediteur || 'inconnu') + '</div>' +
-        '<div class="courriel-suj">' + esc(c.sujet || '(sans objet)') + '</div>' +
-        '<div class="courriel-dat">' + esc((c.recu_le || '').slice(0, 16).replace('T', ' ')) +
-          (c.ignore ? ' · écarté : ' + esc(c.motif || '') : '') +
-          (c.accuse_etat && c.accuse_etat !== 'envoye'
-            ? ' · accusé : ' + esc(c.accuse_etat) : '') + '</div>' +
-      '</div>').join('') : '<p class="hint">Aucun courriel relevé pour le moment.</p>';
-  } catch (e) {
-    boite.className = 'etat-courrier inactif';
-    texte.textContent = e.message;
-  }
-}
-
-$('#courrier-refresh').addEventListener('click', loadCourrier);
-
-/* Accusés : le serveur décide. */
-async function loadAccuses() {
-  const carte = $('#accuse-card');
-  // niveau 3 = administrateur : avant d'appeler, on sait qu'on n'a pas le
-  // droit. Un 403 évité vaut mieux qu'un 403 expliqué dans une console.
-  if (!carte || (window.KELI_NIVEAU ?? 0) < 3) return;
-  try {
-    const d = await api('/api/accuses');
-    carte.hidden = false;
-    const r = d.relais || {};
-    const etat = $('#accuse-etat');
-    const texte = $('#accuse-texte');
-    if (r.actif) {
-      etat.className = 'etat-courrier actif';
-      texte.textContent = r.hote + ':' + r.port + ' · ' + r.securite +
-        (r.authentifie ? ' · authentifié' : '') + ' · depuis ' + r.expediteur;
-    } else {
-      etat.className = 'etat-courrier inactif';
-      texte.textContent = r.message || 'Relais non configuré';
-    }
-    $('#accuse-switch').checked = !!d.actif;
-    const c = d.comptes || {};
-    const noms = { envoye: 'envoyés', refuse: 'retenus', echec: 'en échec',
-                   desactive: 'coupés', non_tente: 'non tentés' };
-    $('#accuse-comptes').textContent = Object.keys(noms).filter((k) => c[k])
-      .map((k) => c[k] + ' ' + noms[k]).join(' · ') || 'Aucun courriel traité.';
-    // La file : ce qui attend un relais ou une reprise. Un échec n'est pas
-    // une impasse, mais il faut le dire et donner le moyen d'agir.
-    const f = d.file || {}, b = $('#accuse-reprendre');
-    $('#accuse-file').textContent = f.en_echec
-      ? f.en_echec + ' en échec · ' + (f.dues ? f.dues + ' à reprendre'
-          : 'reprise programmée') + ' · ' + f.max_essais + ' essais (' +
-        (f.delais_minutes || []).join('/', ) + ' min)' : '';
-    // Le bouton reste proposé dès qu'il y a un échec, même si l'échéance
-    // n'est pas encore due : l'administrateur qui vient de régler un relais
-    // veut pouvoir vérifier tout de suite, sans attendre cinq minutes.
-    b.hidden = !f.en_echec;
-  } catch (e) {
-    // 403 : la carte reste cachée ; l'agent n'a pas à voir un réglage
-    if (!/403|refus/i.test(e.message)) {
-      carte.hidden = false;
-      $('#accuse-texte').textContent = e.message;
-    }
-  }
-}
-
-$('#accuse-refresh').addEventListener('click', loadAccuses);
-$('#accuse-reprendre').addEventListener('click', async () => {
-  const msg = $('#accuse-msg');
-  msg.className = 'msg';
-  msg.textContent = 'Reprise en cours…';
-  try {
-    const r = await api('/api/accuses/reprendre', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
-    });
-    msg.textContent = r.envoyes + ' envoyé(s) · ' + r.encore_en_echec + ' encore en échec' +
-      (r.abandonnes ? ' · ' + r.abandonnes + ' abandonné(s)' : '');
-    loadAccuses();
-  } catch (e) { msg.className = 'msg err'; msg.textContent = e.message; }
-});
-$('#accuse-switch').addEventListener('change', async (ev) => {
-  const msg = $('#accuse-msg');
-  msg.className = 'msg';
-  const actif = ev.target.checked;
-  msg.textContent = actif ? 'Activation…' : 'Coupure…';
-  try {
-    await api('/api/accuses/reglage', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ actif }),
-    });
-    msg.textContent = actif ? 'Les accusés repartent.' : 'Envoi des accusés suspendu.';
-    loadAccuses();
-  } catch (e) {
-    msg.className = 'msg err';
-    msg.textContent = e.message;
-    ev.target.checked = !actif;      // l'écran ne doit pas mentir sur l'état
-  }
-});
-
-$('#eml-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const f = ev.target;
-  const msg = $('#eml-msg');
-  const file = f.eml.files[0];
-  if (!file) return;
-  msg.className = 'msg';
-  msg.textContent = 'Analyse du message…';
-  try {
-    const buf = await file.arrayBuffer();
-    const r = await api('/api/courriels', {
-      method: 'POST', headers: { 'Content-Type': 'message/rfc822' }, body: buf,
-    });
-    if (r.deja_vu) {
-      msg.className = 'msg';
-      msg.textContent = 'Message déjà enregistré : aucun doublon créé.';
-    } else if (r.ignore) {
-      msg.className = 'msg err';
-      msg.textContent = 'Message écarté — ' + (r.motif || 'aucune pièce exploitable');
-    } else {
-      msg.textContent = r.documents.length + ' document(s) créé(s) : ' +
-        r.documents.map((d) => d.reference).join(', ') +
-        (r.motif ? ' · ' + r.motif : '');
-    }
-    f.reset();
-    loadCourrier();
-  } catch (e) { msg.className = 'msg err'; msg.textContent = e.message; }
-});
 
 /* ── Synchronisation différentielle ──────────────────────── */
 $('#sync-btn').addEventListener('click', async () => {

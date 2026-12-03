@@ -249,7 +249,7 @@ personnalisation promise, c'est la zone 3.
 
 ### 5.2 Ce que le prototype démontre (mesuré, pas promis)
 
-Résultats de `python3 pilot/test_pilot.py` — **278 vérifications, 278 réussies** — et de
+Résultats de `python3 pilot/test_pilot.py` — **304 vérifications, 304 réussies** — et de
 `python3 pilot/test_imap.py` — **21 vérifications** :
 
 | Propriété | Mesure |
@@ -261,8 +261,8 @@ Résultats de `python3 pilot/test_pilot.py` — **278 vérifications, 278 réuss
 | Recherche plein texte, p95 | **3,7 ms** |
 | Lecture de la couche texte d'un PDF de 40 pages | **17 ms** (83 589 caractères) |
 | Envoi d'un accusé de réception (relais local) | **25 ms** (médiane sur 5) |
-| Poids de l'interface **compressé** (liaison 3G) | **20,6 Ko** (69 % de moins que le brut) |
-| Interface complète (HTML + CSS + JS + connexion) | **66,2 Ko** (20,6 Ko compressés) |
+| Poids de l'interface **compressé** (liaison 3G) | **20,5 Ko à l'ouverture** (69 % de moins) |
+| Interface complète, tous écrans | **65 Ko** (24,5 Ko compressés) |
 | Synchronisation initiale (5 documents) | 2,8 Ko |
 | Synchronisation suivante (rien de neuf) | **0,1 Ko** |
 | Vérification d'un mot de passe (scrypt) | **~35 ms** |
@@ -288,6 +288,13 @@ Fonctions couvertes par le prototype :
   empreintes de fichier — est signalé par comparaison de texte. Tout local, déterministe,
   sans appel sortant ; le connecteur vers un modèle distant existe, il est **coupé** et
   refuse de transmettre une pièce confidentielle ;
+- **échéances** : chaque pièce est mesurée dans son ÉTAT (pas depuis sa dernière
+  modification, qui bouge à chaque champ appliqué). Le retard est un fait — délai dépassé,
+  date à l'appui ; la priorité est un jugement — cinq facteurs affichés un par un, dont la
+  somme donne le score. Les délais appartiennent à l'administration, se règlent dans
+  l'écran, et chaque changement est tracé avec son effet (« 15→10 j, 2 pièces en retard
+  après réglage »). Un tableau qui crie à tort n'est plus lu : le retard d'un jour vaut zéro
+  point, et l'écran le dit ;
 - **file de reprise** des accusés : un relais tombé ne perd pas l'accusé. Reprise à délais
   croissants (5 min, 1 h, 6 h, 24 h), puis abandon consigné. Le réglage du relais débloque
   la file immédiatement — le cas de la mise en service, où rien n'est encore configuré ;
@@ -355,14 +362,16 @@ La crédibilité d'un cahier des charges tient à ce qu'il exclut :
   elle qui rend chaque proposition vérifiable. Un connecteur distant existe pour combler
   l'écart, mais l'activer envoie le texte des pièces à un tiers : il est coupé, et le rester
   est un choix par défaut, pas un oubli ;
-- pas de **contrôle des pièces** (délai de réponse dépassé, pièce annoncée mais jamais
-  arrivée, priorisation des dossiers) : c'est le second étage, après l'extraction.
+- pas de **contrôle des pièces annoncées mais jamais arrivées** : un courriel qui dit
+  « ci-joint la pièce n° 3 » et n'en porte que deux est détectable, mais il faut un
+  classifieur d'annonces qui tienne. Mieux vaut un contrôle absent qu'un contrôle qui crie
+  à tort — le second apprend à ignorer le premier.
 
 ### 5.4 Architecture cible
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
-│  Poste agent (téléphone ou PC) — 20,6 Ko gzip, hors ligne         │
+│  Poste agent (téléphone ou PC) — 20,5 Ko gzip, hors ligne        │
 │  Service worker, file d'attente locale, synchronisation delta     │
 └───────────────┬──────────────────────────────────────────────────┘
                 │ HTTPS léger, réponses comprimées, curseur

@@ -59,6 +59,9 @@ Python 3.9+ et sa bibliothèque standard suffisent (SQLite FTS5 est compilé ave
 | **Greffier** : propositions pour une pièce (avec preuve et doublons) | `GET /api/records/{id}/propositions` |
 | Application des champs acceptés par l'agent | `POST /api/records/{id}/propositions` |
 | État du greffier et du connecteur distant | `GET /api/agent` |
+| **Échéances** : qui est en retard, et depuis combien de jours | `GET /api/echeances` |
+| **File de travail** priorisée, cloisonnée par habilitation | `GET /api/a-traiter` |
+| Réglage des délais par type de pièce (administration) | `POST /api/echeances/delais` |
 
 ## Propriétés vérifiées
 
@@ -66,8 +69,9 @@ Python 3.9+ et sa bibliothèque standard suffisent (SQLite FTS5 est compilé ave
 
 - démarrage à froid en **~65 ms**, **22,5 Mo** de mémoire résidente ;
 - recherche médiane **1,9 ms** sur 300 documents, p95 **3,0 ms** ;
-- interface complète **66,2 Ko brut / 20,6 Ko compressés**, connexion comprise — le serveur
-  compresse, c'est ce chiffre que vit un agent sur une liaison 3G ;
+- **20,5 Ko compressés à l'ouverture** (connexion comprise), et 4 Ko de plus seulement si
+  l'agent ouvre les échéances ou la boîte aux lettres — le serveur compresse, c'est ce
+  chiffre que vit un agent sur une liaison 3G ;
 - synchronisation à vide : **0,1 Ko** transféré ;
 - le noyau **n'ouvre aucune connexion sortante** — et le module qui pourrait le faire
   (`llm.py`) est inerte sans deux variables d'environnement, contrôlé nommément ;
@@ -911,6 +915,95 @@ Il a été complété : `llm.py` est le seul module sortant, il est inerte sans 
 aucune des deux variables n'a de valeur par défaut. Cinq contrôles couvrent le connecteur
 (muet, accord requis, confidentiel retenu, local sans accord, local sans confidentiel).
 
+## Les échéances : ce qui est en retard, et sur quoi commencer
+
+Un bureau d'ordre ne perd pas ses courriers : il les laisse attendre. Une demande d'agrément
+arrive, elle est enregistrée, elle entre dans un circuit — et trois semaines plus tard personne
+ne sait plus qu'elle attend une réponse depuis trois semaines. Ce n'est pas une défaillance du
+logiciel, c'est une absence de mesure : la fiche dit « en traitement », elle ne dit pas
+« depuis 47 jours ».
+
+Deux choses, et elles n'ont pas la même nature :
+
+| | Nature | Ce qu'on peut en faire |
+|---|---|---|
+| **Le contrôle** | un fait | le délai est dépassé, la date le prouve. On ne le discute pas, on le traite |
+| **La priorité** | un jugement | des facteurs pesés. Un chef de service qui n'est pas d'accord corrige un facteur |
+
+Le module les rend séparément, et c'est délibéré. Un tableau qui mélange les deux produit un
+score que personne ne peut contester ni corriger — donc que personne n'utilise.
+
+### Ce qui mesure le retard, et ce qui le fausse
+
+`updated_at` change à **chaque** modification : une pièce bloquée depuis trois mois paraît
+fraîche dès que quelqu'un lui applique un champ. Le retard se mesure donc sur
+`entree_etat_le` — l'entrée dans l'**état courant**, pas dans la fiche. Une pièce qui a
+attendu trois semaines à l'enregistrement puis est passée en instruction n'a pas un mois de
+retard : elle a quinze jours à son étape.
+
+Deux contrôles du banc vérifient cette distinction : une transition remet le chronomètre à
+zéro, une application de champ **ne le remet pas**.
+
+Trois états, jamais confondus :
+
+- **dépassé** — le délai est franchi (le jour même du délai, ce n'est pas encore un retard) ;
+- **échéance proche** — les cinq derniers jours. C'est le seul moment où l'on peut encore
+  agir, et c'est ce qu'un tableau qui ne parle que de retards ne montre jamais ;
+- **inconnu** — pas de date mesurable. On le dit. Un silence ne doit jamais passer pour une
+  bonne nouvelle.
+
+### La priorité s'explique, elle ne s'impose pas
+
+Le score est la **somme de ses facteurs**, tous affichés :
+
+| Facteur | Poids | Ce qu'il traduit |
+|---|---|---|
+| classification | 8 à 40 | une pièce confidentielle circule moins, donc plus mal |
+| retard | 0 à 40 | ce qu'il y a de trop, pas l'ancienneté totale |
+| échéance proche | 10 | ce qui bascule aujourd'hui demande un geste |
+| expéditeur | 12 à 25 | cabinet, ministère, cour des comptes : délai imposé par la hiérarchie |
+| enjeu | 8 à 20 | mise en demeure, contentieux, recours, « sous huitaine » |
+
+Le retard est **plafonné** à 40 : une pièce oubliée trois ans ne doit pas écraser tout le
+reste du tableau. Et un dépassement d'un jour vaut zéro point — c'est un arbitrage, pas un
+bug, donc l'écran le dit : *« trop peu pour changer l'ordre de la file »*.
+
+Le tri applique le retard **une seule fois** (il est déjà dans le score). Le compter aussi
+comme clé secondaire l'aurait appliqué deux fois et aurait écrasé les autres jugements :
+une pièce confidentielle à 15 jours de retard passait derrière une pièce interne à 26. Bug
+trouvé en écrivant le tri, corrigé, et le raisonnement est dans le code.
+
+### Les délais appartiennent à l'administration
+
+Ce ne sont pas des constantes du logiciel. Ils sont réglés par type de pièce, dans l'écran,
+par l'administrateur seul, et **chaque changement est tracé** :
+
+```
+admin · delais_reglage · courrier 15→10 j — 2 pièce(s) en retard après réglage
+```
+
+Raccourcir un délai fait apparaître d'un coup une dizaine de pièces « en retard ». Ce n'est
+pas un effet de bord, c'est la conséquence voulue d'une décision — à condition de pouvoir
+dire qui l'a prise et quand. Les valeurs refusées (0 jour, 400 jours, non-entier) sont
+renvoyées avec leur motif, jamais appliquées en silence.
+
+### Mesures
+
+| Opération | 2 000 pièces |
+|---|---|
+| `controle()` — qui est en retard | **8 ms** |
+| `a_traiter()` — la file priorisée | **17 ms** |
+
+### Deux défauts corrigés en chemin
+
+**Le tri comptait le retard deux fois.** Trouvé en relisant, pas par le banc — il n'y avait
+pas encore de test sur l'ordre. Le banc en a maintenant.
+
+**La démonstration ne montrait jamais l'état « échéance proche ».** Les âges des pièces de
+démonstration (0, 3, 12, 22, 41 j) tombaient tous hors de la fenêtre des cinq derniers
+jours. Une démo qui n'affiche que deux de ses trois états laisse croire que le troisième
+n'existe pas. Corrigé : 0, 3, 13, 22, 41.
+
 ## Choix de conception, assumés
 
 - **Un seul processus.** Pas de Tomcat, pas de Solr, pas d'ActiveMQ. C'est ce qui rend
@@ -936,11 +1029,16 @@ fédération avec des systèmes tiers. Côté courrier : signature DKIM (elle re
 relève des messages déjà lus, rendu HTML. Voir la section 5.3 du document principal pour la
 liste complète et les raisons.
 
-Côté greffier, deux limites qu'il faut nommer : il **ne comprend pas** — il ne qualifie pas
+Côté greffier, une limite qu'il faut nommer : il **ne comprend pas** — il ne qualifie pas
 une demande, ne résume pas une lettre, ne devine pas une intention, et c'est justement ce
-qui le rend vérifiable ; et le **contrôle des pièces** (délais de réponse dépassés, pièces
-manquantes annoncées dans l'objet et jamais arrivées, priorisation des dossiers) n'est pas
-encore fait. L'extraction était le premier pas ; elle est livrée.
+qui le rend vérifiable.
+
+Côté contrôle, le retard et la priorisation sont livrés ; **les pièces annoncées mais
+jamais arrivées** ne le sont pas. Un courriel qui dit « vous trouverez ci-joint la pièce
+n° 3 » et n'en porte que deux est détectable — la phrase est dans le texte, le compte dans
+la liste des pièces jointes — mais il faut un classifieur d'annonces, et je n'en ai pas
+écrit un qui tienne. Mieux vaut un contrôle absent qu'un contrôle qui crie à tort : le
+second apprend à ignorer le premier.
 
 ## Passer en production
 

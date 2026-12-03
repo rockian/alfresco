@@ -204,3 +204,51 @@ footer{text-align:center;color:var(--muted);font-size:11.5px;padding:18px 12px 2
 .greffier-bilan{color:var(--muted);font-size:11px}
 .doublons{margin-top:8px;padding:6px 8px;border-radius:5px;background:#2a2118;
   border:1px solid #5a4526;color:#e0c78a;font-size:11px;line-height:1.5}
+
+/* ── Échéances : le fait à gauche, le jugement à droite ───────
+   Le retard est un fait, la priorité un jugement. L'écran les sépare : un
+   tableau qui mélange les deux produit un chiffre que personne ne peut
+   contester, donc que personne n'utilise. */
+.ech-bloc{margin:10px 0 4px}
+.ech-bloc h3{font-size:12px;margin:0 0 6px;font-weight:600;letter-spacing:.02em}
+.ech-bloc h3.ech-ligne{display:flex;gap:10px;align-items:center;padding:7px 9px;
+  border-radius:6px;background:var(--panel);border:1px solid var(--line);
+  margin-bottom:5px}
+.ech-ligne.retard{border-left:3px solid var(--dang)}
+.ech-ligne.proche{border-left:3px solid var(--acc2)}
+.ech-jours{display:flex;flex-direction:column;align-items:center;
+  min-width:52px;line-height:1.1}
+.ech-jours b{font-size:16px;font-variant-numeric:tabular-nums}
+.ech-ligne.retard .ech-jours b{color:var(--dang)}
+.ech-ligne.proche .ech-jours b{color:var(--acc2)}
+.ech-jours em{font-size:9px;color:var(--muted);font-style:normal}
+.ech-corps{display:flex;flex-direction:column;gap:2px;min-width:0}
+.ech-corps strong{font-size:12.5px;font-weight:600}
+.ech-meta{font-size:10.5px;color:var(--muted);overflow-wrap:anywhere}
+.ech-tache{padding:8px 10px;border-radius:6px;background:var(--panel);
+  border:1px solid var(--line);border-left:3px solid var(--line);
+  margin-bottom:6px}
+.ech-tache.haute{border-left-color:var(--dang)}
+.ech-tache.moyenne{border-left-color:var(--acc2)}
+.ech-tete{display:flex;align-items:baseline;gap:8px}
+.ech-score{font-size:16px;font-weight:700;font-variant-numeric:tabular-nums;
+  color:var(--muted);min-width:26px}
+.ech-tache.haute .ech-score{color:var(--dang)}
+.ech-tache.moyenne .ech-score{color:var(--acc2)}
+.ech-tete strong{font-size:12.5px}
+.ech-bande{margin-left:auto;font-size:9.5px;text-transform:uppercase;
+  letter-spacing:.06em;color:var(--muted)}
+.ech-facteurs{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}
+.ech-facteur{font-size:9.5px;padding:2px 6px;border-radius:10px;
+  background:#16221c;border:1px solid var(--line);color:#9fb8a9;
+  cursor:help}
+.delai-ligne{display:flex;align-items:center;gap:7px;margin-bottom:4px;
+  font-size:11.5px}
+.delai-ligne span{min-width:110px;color:var(--muted)}
+.delai-ligne input{width:62px;background:#0f1a15;border:1px solid var(--line);
+  color:var(--ink);border-radius:4px;padding:2px 5px;font:inherit;
+  font-size:11.5px;text-align:right}
+#ech-delais-enreg{margin-top:8px;background:var(--panel);
+  border:1px solid var(--line);color:#cfe3d6;border-radius:6px;
+  padding:4px 10px;font:inherit;font-size:11.5px;cursor:pointer}
+#ech-delais-enreg:hover{border-color:var(--acc);color:#fff}
