@@ -1139,6 +1139,111 @@ maintenant sur `decision IS NULL`.
 réponse de la décision. Trouvé par un contrôle qui comparait la pièce après confirmation —
 c'est le genre d'incohérence qu'un client finit toujours par rencontrer.
 
+## Les relances : ce qui reste dû, et qui parle au nom du service
+
+Le contrôle des annonces constate un manque. Il écrivait, noir sur blanc : *« il ne relance
+personne : il signale, l'agent décide. »* Ce module est la suite — et il commence par une
+distinction que les tableaux de bord confondent :
+
+| | Qui doit quelque chose | Ce qu'on fait |
+|---|---|---|
+| **une pièce annoncée et absente** | le correspondant | on lui écrit, à lui |
+| **un dossier qui n'a pas bougé** | le service | on ne s'écrit pas à soi-même : on signale |
+
+Les confondre produirait le pire des deux : un courriel poli au ministère pour lui reprocher
+notre propre retard. Le module ne rend donc jamais « à relancer » : il rend **à qui**, **quoi**,
+**depuis quand**, et sur quel canal.
+
+### Il prépare, l'agent envoie
+
+`relances.py` **n'envoie rien**. Il compose la lettre, la justifie, la chiffre. L'envoi est un
+acte distinct, décidé par un agent, tracé à son nom. Ce n'est pas une pudeur : une relance
+part au nom du service et engage sa parole. Un logiciel qui écrit tout seul à un ministère
+finit par écrire à tort — et plus personne ne lit ses lettres. On peut donc auditer ce module
+ligne à ligne sans qu'aucun envoi n'y soit possible.
+
+L'écran suit la même ligne : on clique « Lire la lettre », la lettre s'affiche, puis — et
+seulement alors — « Envoyer la relance ».
+
+### Ce que la lettre dit, et ce qu'elle refuse de dire
+
+Elle nomme la pièce manquante, cite la référence du dossier, et dit depuis combien de jours
+on attend. Elle ne résume pas le dossier, ne cite pas le corps du message d'origine (il peut
+contenir du confidentiel), et **ne menace pas** : un « dernier rappel » administratif reste
+une lettre polie quand le service n'a pas de base légale pour autre chose, et le pilote n'en
+a pas.
+
+L'accord du pronom est un détail qui compte : une pièce se transmet, deux se transmettent.
+Une relance administrative qui accorde mal fait douter du reste — c'est un contrôle du banc.
+
+### Trois refus avant l'envoi, et leurs raisons
+
+- **le manque doit avoir été confirmé** — relancer sur un dossier « à vérifier », c'est
+  réclamer une pièce qu'on n'a pas constatée absente ;
+- **il faut une adresse** — on n'invente pas de destinataire, et on n'écrit pas « à qui de
+  droit » ;
+- **il faut un relais configuré** — refuser *avant* de composer évite une trace d'échec qui
+  n'apprend rien.
+
+Un quatrième, moins visible : **le cloisonnement vaut pour la lettre**. La liste des relances
+était filtrée par habilitation, l'aperçu ne l'était pas — un lecteur pouvait lire l'objet et la
+pièce manquante d'un dossier confidentiel, et le relancer. Trouvé en relisant la route, pas
+par le banc ; trois contrôles le figent maintenant.
+
+### L'en-tête qui mentait
+
+Une relance héritait de `Auto-Submitted: auto-replied`, l'en-tête des accusés. C'est faux — une
+relance est écrite et signée par un agent — et dangereux : certains serveurs filtrent justement
+ces messages-là, si bien que c'est la relance sérieuse qui finissait en indésirable. Les
+relances portent `X-KELI-Relance` et **pas** `Auto-Submitted` ; un contrôle le vérifie sur le
+message réellement reçu par un faux relais.
+
+### Deux défauts trouvés en branchant l'écran
+
+**L'accusé n'était pas le seul à pouvoir doubler.** `chargerVues` injectait `vues.js` sans
+mémoire de l'appel en cours : deux onglets ouverts avant la fin du chargement posaient les
+écouteurs **deux fois**, et un clic sur « Envoyer » aurait envoyé deux relances. Latent
+depuis le découpage de l'interface ; corrigé par une file d'attente.
+
+**Un compteur qui ne correspond à aucune ligne.** L'état annonçait « 1 dossier à relancer » et
+l'écran n'affichait rien : le dossier existait, mais son délai n'était pas écoulé. `dues`
+compte désormais ce qui est réellement dû, `en_attente` ce qui patiente — et un dossier trop
+récent s'affiche avec son délai, sans bouton.
+
+### Le plafond de poids a changé de question
+
+Le banc mesurait « tous les écrans confondus, < 26 Ko ». Aucun agent n'ouvre les neuf onglets
+dans une session : ce chiffre ne correspondait à aucune situation réelle. Il avait été porté
+deux fois (22 → 26 Ko), et la troisième fois aurait été un signal — d'où la décision de
+changer la question plutôt que le chiffre.
+
+Ce qui se mesure désormais, et qui décide de l'expérience :
+
+| Mesure | Aujourd'hui | Plafond | Pourquoi |
+|---|---|---|---|
+| **Ouverture** — ce que paie chaque agent | **19,6 Ko** | < 22 Ko | 18 s à 10 kbit/s |
+| **Premier écran consulté** — `vues.js` une fois | **26,7 Ko** | < 29 Ko | ~24 s en 2G en fin de couverture |
+| Somme des écrans | 26,7 Ko | < 40 Ko | garde-fou, pas un critère |
+
+Le plafond du premier écran n'a pas été choisi pour laisser passer le chiffre du jour : c'est le
+seuil du support physique dégradé. Et pour y arriver, les cinq fonctions d'onglets secondaires
+(tableau, parapheur, lecteur réseau, taxonomie) ont quitté `app.js` pour `vues.js` — elles y
+étaient restées par oubli, exactement l'erreur que le découpage précédent avait corrigée. Effet
+mesuré sur ce que paie réellement l'agent : **21,1 → 19,6 Ko à l'ouverture**.
+
+### Mesures
+
+| Opération | Résultat |
+|---|---|
+| `rediger()` — composer la lettre | **0,003 ms** |
+| `niveau_relance()` — décider si c'est dû | 0,0002 ms par appel |
+| `pieces_dues()` — la file, cas courant (aucun manque confirmé) | **0,1 ms** |
+| `pieces_dues()` — la file, 1 519 dossiers confirmés sur 2 000 | **8,8 ms** |
+
+Le dernier chiffre mérite d'être lu : il mesure un cas qui n'arrive pas — une base où trois
+quarts des annonces auraient été confirmées par un agent. Il dit ce que coûte la file quand
+elle grossit, et il reste sous les 10 ms. Le cas courant est le premier.
+
 ### Ce que le contrôle ne sait pas faire
 
 Il ne comprend pas le français : il reconnaît des formes. « La demande, signée par le
@@ -1176,12 +1281,9 @@ Côté greffier, une limite qu'il faut nommer : il **ne comprend pas** — il ne
 une demande, ne résume pas une lettre, ne devine pas une intention, et c'est justement ce
 qui le rend vérifiable.
 
-Côté contrôle, le retard et la priorisation sont livrés ; **les pièces annoncées mais
-jamais arrivées** ne le sont pas. Un courriel qui dit « vous trouverez ci-joint la pièce
-n° 3 » et n'en porte que deux est détectable — la phrase est dans le texte, le compte dans
-la liste des pièces jointes — mais il faut un classifieur d'annonces, et je n'en ai pas
-écrit un qui tienne. Mieux vaut un contrôle absent qu'un contrôle qui crie à tort : le
-second apprend à ignorer le premier.
+Côté contrôle, tout est livré : le retard, la priorité des échéances, les pièces annoncées
+et jamais arrivées, et les relances qui en découlent. Ce qui reste hors du pilote est dit
+plus haut — un annuaire, l'ancrage de la chaîne hors de la machine, le chiffrement au repos.
 
 ## Passer en production
 

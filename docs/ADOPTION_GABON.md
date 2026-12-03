@@ -249,7 +249,7 @@ personnalisation promise, c'est la zone 3.
 
 ### 5.2 Ce que le prototype démontre (mesuré, pas promis)
 
-Résultats de `python3 pilot/test_pilot.py` — **349 vérifications, 349 réussies** — et de
+Résultats de `python3 pilot/test_pilot.py` — **390 vérifications, 390 réussies** — et de
 `python3 pilot/test_imap.py` — **21 vérifications** :
 
 | Propriété | Mesure |
@@ -261,8 +261,8 @@ Résultats de `python3 pilot/test_pilot.py` — **349 vérifications, 349 réuss
 | Recherche plein texte, p95 | **3,7 ms** |
 | Lecture de la couche texte d'un PDF de 40 pages | **17 ms** (83 589 caractères) |
 | Envoi d'un accusé de réception (relais local) | **25 ms** (médiane sur 5) |
-| Poids de l'interface **compressé** (liaison 3G) | **20,6 Ko à l'ouverture** (69 % de moins) |
-| Interface complète, tous écrans | **66 Ko** (25,3 Ko compressés) |
+| Poids de l'interface **compressé** (liaison 3G) | **19,6 Ko à l'ouverture** (70 % de moins) |
+| Premier écran consulté, `vues.js` compris | **26,7 Ko compressés** |
 | Synchronisation initiale (5 documents) | 2,8 Ko |
 | Synchronisation suivante (rien de neuf) | **0,1 Ko** |
 | Vérification d'un mot de passe (scrypt) | **~35 ms** |
@@ -309,6 +309,15 @@ Fonctions couvertes par le prototype :
   constaté, quand. Le statut (où en est le dossier) et la décision (ce que l'agent en a
   fait) y sont deux colonnes distinctes : un manque confirmé reste un manque, et l'écran
   ne peut pas effacer ce qu'il venait de prouver ;
+- **relances** : ce qui reste dû, à qui, et depuis quand — deux natures distinctes. Une pièce
+  annoncée et absente engage le correspondant : on lui écrit. Un dossier qui n'a pas bougé
+  engage le service : on ne s'écrit pas à soi-même, on signale. Le module **n'envoie rien** :
+  il compose la lettre (la pièce manquante nommée, la référence citée, le nombre de jours),
+  l'agent la relit puis l'envoie, et la trace porte son nom. Trois refus avant l'envoi —
+  manque non confirmé, pas d'adresse, pas de relais — et le cloisonnement vaut pour la lettre
+  comme pour la liste. Le ton monte par paliers (première relance, seconde, dernier rappel)
+  sans jamais menacer : quand le service n'a pas de base légale pour autre chose, une lettre
+  polie est la seule qui tienne ;
 - **file de reprise** des accusés : un relais tombé ne perd pas l'accusé. Reprise à délais
   croissants (5 min, 1 h, 6 h, 24 h), puis abandon consigné. Le réglage du relais débloque
   la file immédiatement — le cas de la mise en service, où rien n'est encore configuré ;
@@ -386,7 +395,7 @@ La crédibilité d'un cahier des charges tient à ce qu'il exclut :
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
-│  Poste agent (téléphone ou PC) — 20,6 Ko gzip, hors ligne        │
+│  Poste agent (téléphone ou PC) — 19,6 Ko gzip, hors ligne        │
 │  Service worker, file d'attente locale, synchronisation delta     │
 └───────────────┬──────────────────────────────────────────────────┘
                 │ HTTPS léger, réponses comprimées, curseur

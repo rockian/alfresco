@@ -272,6 +272,16 @@
       <p class="msg" id="annonce-msg" role="status"></p>
     </div>
 
+    <!-- RELANCES : ce qui est dû, et la lettre relue avant qu'elle parte. -->
+    <div class="card" id="relance-card" hidden>
+      <h2>Ce qui reste dû</h2>
+      <p class="hint" id="relance-resume">Chargement…</p>
+      <div id="relance-liste"></div>
+      <pre class="lettre" id="relance-lettre" hidden></pre>
+      <p class="msg" id="relance-msg"></p>
+      <div class="ann-actes"><button type="button" id="relance-envoyer" hidden>Envoyer la relance</button></div>
+    </div>
+
     <div class="card" id="accuse-card" hidden>
       <h2>Accusés de réception</h2>
       <p class="hint">
