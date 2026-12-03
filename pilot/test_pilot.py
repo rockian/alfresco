@@ -1844,8 +1844,105 @@ def _corps(port, db, tmp, proc):
         st, body, _, _ = http(port, f"/api/annonces/{aid}/trancher", "POST",
                                json.dumps({"decision": "confirmee"}).encode(),
                                {"Content-Type": "application/json"},
+                               session=SESSIONS["marie"])
+        check("un dossier déjà tranché ne se tranche pas deux fois", st == 400,
+              str(st))
+        st, body, _, _ = http(port, f"/api/annonces/{aid}/trancher", "POST",
+                               json.dumps({"decision": "confirmee"}).encode(),
+                               {"Content-Type": "application/json"},
                                session=SESSIONS["pierre"])
         check("un lecteur ne tranche pas : 403", st == 403, str(st))
+
+        print("\n=== L'HISTORIQUE DES ANNONCES : CE QUI EST TRANCHÉ RESTE LISIBLE ===")
+        # Le défaut d'origine : confirmer un manque écrasait le statut, si bien
+        # que le dossier — et le nom de la pièce manquante — disparaissait de
+        # l'historique. On vérifie qu'il reste, avec sa pièce et sa trace.
+        st, body, _, _ = http(port, "/api/annonces?statut=toutes", session=SESSIONS["marie"])
+        tous = json.loads(body)
+        # Un dossier NEUF, non tranché : les précédents du bloc ont déjà reçu
+        # une décision, et un dossier tranché ne se tranche pas deux fois.
+        import sqlite3 as _sq
+        cx = _sq.connect(db)
+        cx.row_factory = _sq.Row
+        aid2 = cx.execute(
+            "INSERT INTO pieces_annoncees(message_id, record_id, annoncees, recues,"
+            " statut, niveau, manquantes, source, regle, constate_le)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("<hist@x>", None, 3, 2, "manquante", "certain",
+             json.dumps(["le plan de financement"], ensure_ascii=False),
+             "Vous trouverez ci-joint la demande, l'avis et le plan de financement.",
+             "énumération", "2026-12-01T08:00:00Z")).lastrowid
+        cx.execute("INSERT INTO courriels(message_id, recu_le, expediteur, sujet, "
+                   "documents, ignore, motif) VALUES (?,?,?,?,?,?,?)",
+                   ("<hist@x>", "2026-12-01T08:00:00Z", "s@x",
+                    "Dossier d'historique", "[]", 0, ""))
+        cx.commit()
+        cx.close()
+        st, body, _, _ = http(port, "/api/annonces?statut=toutes", session=SESSIONS["marie"])
+        tous = json.loads(body)
+        cible = next(a for a in tous["annonces"] if a["id"] == aid2)
+        st, body, _, _ = http(port, f"/api/annonces/{cible['id']}/trancher", "POST",
+                               json.dumps({"decision": "confirmee"}).encode(),
+                               {"Content-Type": "application/json"},
+                               session=SESSIONS["marie"])
+        conf = json.loads(body)
+        check("confirmer un manque ne change pas le statut du dossier",
+              conf["statut"] == "manquante", conf["statut"])
+        check("la décision est enregistrée à part du statut",
+              conf.get("decision") == "confirmee" and bool(conf.get("traite_le")))
+        check("la pièce manquante reste nommée après confirmation",
+              conf["manquantes"] == ["le plan de financement"], str(conf["manquantes"]))
+
+        st, body, _, _ = http(port, "/api/annonces?statut=toutes", session=SESSIONS["marie"])
+        hist = json.loads(body)
+        garde = next((a for a in hist["annonces"] if a["id"] == cible["id"]), None)
+        check("le dossier tranché reste dans l'historique", garde is not None)
+        check("l'historique dit qui a tranché et quand",
+              garde and garde["traite_par"] and garde["traite_le"])
+        check("l'historique dit ce que le dossier attend encore",
+              garde and "confirmé" in garde["attente"], garde and garde["attente"])
+        # l'ordre : ce qui attend passe avant ce qui est tranché
+        ouverts = [i for i, a in enumerate(hist["annonces"]) if not a["decision"]]
+        clos = [i for i, a in enumerate(hist["annonces"]) if a["decision"]]
+        check("les dossiers à traiter sont listés avant les tranchés",
+              not ouverts or not clos or max(ouverts) < min(clos),
+              f"ouverts {ouverts} / tranchés {clos}")
+        check("le dossier qu'on vient de confirmer figure parmi les tranchés",
+              cible["id"] in [hist["annonces"][i]["id"] for i in clos])
+        # les compteurs : ceux qui restent à trancher, et ceux déjà tranchés
+        etat = hist["etat"]
+        check("les compteurs séparent l'attente des décisions",
+              etat["en_attente"] == len(ouverts) and
+              etat["confirmees"] + etat["ignorees"] == len(clos), str(etat))
+        # et le cloisonnement s'applique aussi aux compteurs : savoir qu'un
+        # dossier confidentiel est incomplet, c'est déjà savoir qu'il existe.
+        import sqlite3 as _sq
+        cx = _sq.connect(db)
+        rid = cx.execute(
+            "INSERT INTO records(reference,title,filename,sha256,size_bytes,"
+            "folder_path,classification,updated_at,status) VALUES "
+            "('CA/2026/9999','Note réservée','n.pdf','x',1,'/','confidentiel',"
+            "'2026-12-01','recu')").lastrowid
+        cx.execute("INSERT INTO pieces_annoncees(message_id, record_id, annoncees, "
+                   "recues, statut, niveau, manquantes, source, regle, constate_le) "
+                   "VALUES ('<conf@x>',?,2,1,'manquante','certain','[\"l''annexe\"]',"
+                   "'x','y','2026-12-01T00:00:00Z')", (rid,))
+        cx.commit()
+        cx.close()
+        vu = {}
+        for qui in ("pierre", "marie"):
+            st, body, _, _ = http(port, "/api/annonces?statut=toutes",
+                                   session=SESSIONS[qui])
+            d = json.loads(body)
+            vu[qui] = (d["etat"]["en_attente"],
+                       any(a["id"] and a["record_id"] == rid for a in d["annonces"]))
+        check("un lecteur ne voit pas le dossier confidentiel incomplet",
+              vu["pierre"][1] is False, str(vu["pierre"]))
+        check("son compteur ne le trahit pas non plus",
+              vu["pierre"][0] < vu["marie"][0],
+              f"pierre {vu['pierre'][0]} / marie {vu['marie'][0]}")
+        check("un viseur voit le dossier et son compte",
+              vu["marie"][1] is True and vu["marie"][0] > vu["pierre"][0])
 
         print("\n=== LES PIÈCES ANNONCÉES : CE QUI SE PROUVE, CE QUI SE SOUPÇONNE ===")
         an = keli_annonces

@@ -1061,19 +1061,54 @@ dans la file de l'onglet « Boîte aux lettres », et se tranche :
 Les deux décisions sont tracées au journal (`annonce_manquante`, `annonce_confirmee`,
 `annonce_infirmee`). Un contrôle dont on ne compte pas les erreurs ne s'améliore jamais.
 
+### L'historique : ce qui a été tranché reste lisible
+
+Un dossier tranché ne disparaît pas. Il **descend** dans la même liste, sous les dossiers qui
+attendent encore, et il garde tout :
+
+```
+Dossier d'agrément SILVERSTAR LOGISTIC SARL
+Manque confirmé le 2026-12-03 par marie
+le plan de financement
+```
+
+Trois décisions de conception se cachent derrière ces quatre lignes.
+
+**Le statut et la décision ne sont pas la même chose.** Un manque confirmé reste un dossier
+`manquante` : la pièce n'est toujours pas arrivée. Seule la décision change (`confirmee`), et
+c'est elle qui sort le dossier de la file d'attente. Les confondre faisait exactement ce que
+l'historique devait empêcher — confirmer un manque effaçait le nom de la pièce qui manquait.
+
+**Une décision ne se reprend pas ici.** Un dossier déjà tranché renvoie `400` avec le nom de
+qui l'a tranché. Revenir sur une décision est un acte d'audit, pas un double clic : l'écran
+retire les boutons, le serveur le refuse, et le journal garde la trace.
+
+**L'ordre est calculé par le serveur** (`decision IS NULL` d'abord, puis du plus récent au
+plus ancien). L'écran reçoit 20 lignes déjà triées : il n'a pas à décider quels dossiers
+méritent d'être vus quand l'historique devient long.
+
+Une ligne de conduite, enfin : les **compteurs sont cloisonnés comme les listes**. Savoir
+qu'un dossier confidentiel est incomplet, c'est déjà savoir qu'il existe. Un lecteur ne voit
+ni le dossier, ni le compte qui le trahirait.
+
 ### Mesures
 
 | Opération | 2 000 annonces en base |
 |---|---|
-| `controler()` — un courriel à l'entrée | **1,2 ms** |
-| `etat()` — les compteurs de la carte | **0,1 ms** |
-| `liste_annonces(100)` — la file | **1,0 ms** |
+| `controler()` — un courriel à l'entrée | **0,1 ms** |
+| `etat()` — les compteurs de la carte | **0,5 ms** (1,8 ms cloisonné) |
+| `liste_annonces(100)` — la file triée | **1,0 ms** |
 
 Le coût est négligeable devant l'ingestion elle-même (3,2 ms/document). Le contrôle lit le
 corps du message, jamais l'objet : un objet « pièces jointes » sans pièce est un piège
 courant, et un objet ne prouve rien.
 
-### Trois défauts corrigés en chemin
+Un chiffre qu'il faut lire correctement : au **premier** appel, `controler()` met 1,2 ms
+parce que Python compile les expressions régulières du module. Les appels suivants tombent à
+0,1 ms. Citer le premier chiffre comme un coût par courriel aurait été un abus de langage —
+d'où la ligne ci-dessus, qui donne le régime établi, et celle-ci qui dit l'amorçage.
+
+### Défauts corrigés en chemin
 
 **Le cas le plus grave était muet.** Un message qui annonce trois pièces et n'en porte
 **aucune** emprunte la branche « reçu, sans suite » — celle qui n'enregistre aucun document.
@@ -1088,6 +1123,21 @@ disparaissait. Un contrôle qui ne rend que ses certitudes cache sa couverture.
 un nom courant. Le mot figurait dans la liste des mots de remplissage, si bien que
 « l'annexe » ne se rapprochait d'aucun fichier : la pièce jointe `annexe.pdf` était déclarée
 manquante. Trouvé par un contrôle du banc qui envoyait précisément une annexe.
+
+### Trois défauts corrigés en ajoutant l'historique
+
+**Confirmer un manque effaçait le manque.** Le statut servait à la fois d'état du dossier et
+de décision : le passer à `confirmee` faisait sortir le dossier de la file — et l'historique
+n'avait plus le nom de la pièce à réclamer. La colonne `decision` sépare les deux, et la
+migration récupère les décisions déjà prises depuis l'ancien statut.
+
+**Le tri remontait les dossiers tranchés en tête.** Il testait `statut IN ('manquante',
+'a_verifier')`, or un manque confirmé garde ce statut : il restait premier. Le tri porte
+maintenant sur `decision IS NULL`.
+
+**L'API rendait `manquantes` sous deux formes.** Liste dans la file, chaîne JSON dans la
+réponse de la décision. Trouvé par un contrôle qui comparait la pièce après confirmation —
+c'est le genre d'incohérence qu'un client finit toujours par rencontrer.
 
 ### Ce que le contrôle ne sait pas faire
 

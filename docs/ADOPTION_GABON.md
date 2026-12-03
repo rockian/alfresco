@@ -249,7 +249,7 @@ personnalisation promise, c'est la zone 3.
 
 ### 5.2 Ce que le prototype démontre (mesuré, pas promis)
 
-Résultats de `python3 pilot/test_pilot.py` — **336 vérifications, 336 réussies** — et de
+Résultats de `python3 pilot/test_pilot.py` — **349 vérifications, 349 réussies** — et de
 `python3 pilot/test_imap.py` — **21 vérifications** :
 
 | Propriété | Mesure |
@@ -304,7 +304,11 @@ Fonctions couvertes par le prototype :
   pièces habituelles »). Une énumération de destinataires n'allume rien. Le contrôle
   **n'empêche jamais** un courriel d'entrer : un message refusé ne se contrôle plus, et
   l'agent apprendrait à contourner l'outil. La fausse alerte se corrige d'un clic et se
-  compte — c'est la seule mesure de la qualité du contrôle ;
+  compte — c'est la seule mesure de la qualité du contrôle. Un dossier tranché ne
+  disparaît pas : il descend dans la liste et garde tout — la pièce qui manque, qui l'a
+  constaté, quand. Le statut (où en est le dossier) et la décision (ce que l'agent en a
+  fait) y sont deux colonnes distinctes : un manque confirmé reste un manque, et l'écran
+  ne peut pas effacer ce qu'il venait de prouver ;
 - **file de reprise** des accusés : un relais tombé ne perd pas l'accusé. Reprise à délais
   croissants (5 min, 1 h, 6 h, 24 h), puis abandon consigné. Le réglage du relais débloque
   la file immédiatement — le cas de la mise en service, où rien n'est encore configuré ;

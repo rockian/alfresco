@@ -182,9 +182,12 @@ CREATE TABLE IF NOT EXISTS pieces_annoncees (
     annoncees   INTEGER NOT NULL DEFAULT 0,
     recues      INTEGER NOT NULL DEFAULT 0,
     -- « manquante » (annonce certaine, pièce absente) · « a_verifier »
-    -- (annonce probable ou renommage probable) · « confirmee » (l'agent a
-    -- constaté l'absence) · « ignoree » (l'agent a dit que tout était là)
+    -- (annonce probable ou renommage probable) · « ignoree » (l'agent a dit
+    -- que tout était là). Le STATUT dit où en est le dossier ; la DÉCISION
+    -- dit ce que l'agent en a fait, et les deux ne se confondent pas : un
+    -- manque confirmé reste un manque — la pièce n'est toujours pas arrivée.
     statut      TEXT NOT NULL DEFAULT 'manquante',
+    decision    TEXT,
     niveau      TEXT NOT NULL,
     manquantes  TEXT NOT NULL DEFAULT '[]',
     source      TEXT,
@@ -342,6 +345,19 @@ def init_db(db_path: str) -> None:
                          "ON courriels(accuse_etat, accuse_prochain)")
             conn.commit()
             print("[keli] migration : file de reprise des accusés ajoutée")
+        # migration : la décision de l'agent, distincte du statut du dossier.
+        # Une base créée avant cette colonne récupère ses décisions passées
+        # depuis l'ancien statut, si bien qu'aucun historique ne se perd.
+        acols = {r["name"] for r in conn.execute("PRAGMA table_info(pieces_annoncees)")}
+        if "decision" not in acols:
+            conn.execute("ALTER TABLE pieces_annoncees ADD COLUMN decision TEXT")
+            conn.execute("UPDATE pieces_annoncees SET decision='ignoree' "
+                         "WHERE statut='ignoree'")
+            conn.execute("UPDATE pieces_annoncees SET decision='confirmee', "
+                         "statut=CASE WHEN niveau='certain' THEN 'manquante' "
+                         "ELSE 'a_verifier' END WHERE statut='confirmee'")
+            conn.commit()
+            print("[keli] migration : décision des annonces séparée du statut")
         # migration : rattraper la liaison courriel ↔ documents sur les bases
         # existantes, à partir du JSON déjà stocké (idempotent)
         deja = conn.execute("SELECT COUNT(*) n FROM courriel_documents").fetchone()["n"]
@@ -1256,7 +1272,12 @@ def liste_annonces(conn: sqlite3.Connection, statut: str | None = None,
               FROM pieces_annoncees a
               LEFT JOIN courriels c ON c.message_id = a.message_id
               {where}
-             ORDER BY a.constate_le DESC LIMIT ?""", args + [limite]).fetchall()
+             -- les dossiers à trancher d'abord, puis les tranchés du plus
+             -- récent au plus ancien. L'écran n'a pas à faire ce tri, et le
+             -- faire côté serveur évite qu'un historique volumineux chasse
+             -- de la liste le dossier qui attend encore.
+             ORDER BY (a.decision IS NULL) DESC, COALESCE(a.traite_le, a.constate_le) DESC
+             LIMIT ?""", args + [limite]).fetchall()
     sortie = []
     for r in rows:
         d = dict(r)
@@ -1264,6 +1285,15 @@ def liste_annonces(conn: sqlite3.Connection, statut: str | None = None,
             d["manquantes"] = json.loads(d.get("manquantes") or "[]")
         except ValueError:
             d["manquantes"] = []
+        # ce que le dossier attend, dit une fois et au bon endroit
+        if d.get("decision") == "confirmee":
+            d["attente"] = "manque confirmé — pièce toujours attendue"
+        elif d.get("statut") == "ignoree":
+            d["attente"] = "fausse alerte du contrôle"
+        elif d.get("statut") == "manquante":
+            d["attente"] = "la pièce annoncée manque"
+        else:
+            d["attente"] = "à vérifier par l'agent"
         sortie.append(d)
     return sortie
 
@@ -1280,13 +1310,28 @@ def traiter_annonce(conn: sqlite3.Connection, annonce_id: int, decision: str,
     """
     if decision not in ("confirmee", "ignoree"):
         raise ValueError("décision invalide : confirmee ou ignoree")
+    # statut et décision ne sont pas la même chose : un dossier « manquante »
+    # qu'on confirme doit RESTER « manquante » (la pièce manque toujours) et
+    # garder sa liste de pièces ; seule sa décision est prise. Écraser le
+    # statut faisait disparaître de l'historique le nom de ce qui manque —
+    # c'est-à-dire l'information qu'on venait de relire.
     row = conn.execute("SELECT * FROM pieces_annoncees WHERE id=?",
                        (annonce_id,)).fetchone()
     if not row:
         raise KeyError(f"annonce {annonce_id} introuvable")
+    # Un dossier déjà tranché ne se tranche pas deux fois : sinon on perd la
+    # trace de qui a décidé quoi, et l'historique devient un brouillon. Pour
+    # revenir sur une décision, la voie est le journal d'audit, pas ce bouton.
+    if row["decision"]:
+        raise ValueError(f"annonce {annonce_id} déjà tranchée "
+                         f"({row['decision']} par {row['traite_par']})")
+    # Le statut ne change que si l'agent a dit que la machine s'était trompée :
+    # un manque confirmé reste un manque, et sa liste de pièces reste lisible.
+    statut = "ignoree" if decision == "ignoree" else row["statut"]
     conn.execute(
-        "UPDATE pieces_annoncees SET statut=?, traite_le=?, traite_par=? WHERE id=?",
-        (decision, now_iso(), acteur, annonce_id))
+        "UPDATE pieces_annoncees SET statut=?, decision=?, traite_le=?, traite_par=? "
+        "WHERE id=?",
+        (statut, decision, now_iso(), acteur, annonce_id))
     manquantes = json.loads(row["manquantes"] or "[]")
     audit(conn, row["record_id"],
           "annonce_" + ("confirmee" if decision == "confirmee" else "infirmee"),
@@ -1295,8 +1340,16 @@ def traiter_annonce(conn: sqlite3.Connection, annonce_id: int, decision: str,
            else f"faux positif du contrôle : {', '.join(manquantes)[:140]}")
           + (f" — {note[:80]}" if note else ""))
     conn.commit()
-    return dict(conn.execute("SELECT * FROM pieces_annoncees WHERE id=?",
-                             (annonce_id,)).fetchone())
+    # la ligne telle que l'API la rend ailleurs : « manquantes » est une liste,
+    # pas la chaîne JSON stockée. Deux formes pour la même donnée obligent le
+    # client à connaître le stockage — et il finirait par se tromper.
+    rendu = dict(conn.execute("SELECT * FROM pieces_annoncees WHERE id=?",
+                              (annonce_id,)).fetchone())
+    try:
+        rendu["manquantes"] = json.loads(rendu.get("manquantes") or "[]")
+    except ValueError:
+        rendu["manquantes"] = []
+    return rendu
 
 
 # ─────────────────────────────────────────── accusé de réception
@@ -1897,7 +1950,6 @@ class Handler(BaseHTTPRequestHandler):
                     avec_droit = [c for c, r in auth.CLASS_RANK.items()
                                   if r <= auth.CLASS_RANK[auth.max_classification(
                                       self._current_user())]]
-                    marks = ",".join("?" for _ in avec_droit)
                     # le cloisonnement s'applique ici comme ailleurs : un
                     # dossier confidentiel ne se signale pas à un lecteur
                     lignes = []
@@ -1910,12 +1962,10 @@ class Handler(BaseHTTPRequestHandler):
                                 (a["record_id"],)).fetchone()
                         if rec and rec["classification"] not in avec_droit:
                             continue
-                        a["attente"] = "la pièce annoncée manque" if a["statut"] == "manquante" \
-                            else "à vérifier par l'agent"
                         lignes.append(a)
                     return self._json(200, {
                         "annonces": lignes,
-                        "etat": annonces.etat(conn),
+                        "etat": annonces.etat(conn, avec_droit),
                         "statut": statut,
                     })
             if path == "/api/courriels":
