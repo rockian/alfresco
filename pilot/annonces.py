@@ -430,13 +430,39 @@ def controler(corps: str, pieces: list[str], refus: list[str] | None = None) -> 
     return resultat
 
 
-def etat(conn) -> dict:
-    """Ce que l'écran montre : combien de dossiers ont un manque signalé."""
+def etat(conn, avec_droit: list[str] | None = None) -> dict:
+    """Ce que l'écran montre : combien de dossiers ont un manque signalé.
+
+    « en_attente » compte les dossiers réellement à trancher. L'écran ne peut
+    pas le déduire de la somme des statuts : un dossier classé « manquante »
+    puis confirmé change de statut, si bien qu'un total « manquantes +
+    confirmees » compterait deux fois un dossier qui n'en fait qu'un. Le
+    compter ici évite de faire faire de l'arithmétique à l'affichage.
+    """
+    # Le cloisonnement s'applique aux COMPTEURS aussi : savoir qu'un dossier
+    # confidentiel est incomplet, c'est déjà savoir qu'il existe. Le filtre
+    # est une liste blanche de classifications (« None » = tout).
+    filtre, args = "", []
+    if avec_droit is not None:
+        filtre = (" AND (a.record_id IS NULL OR EXISTS (SELECT 1 FROM records r "
+                  "WHERE r.id = a.record_id AND r.classification IN ("
+                  + ",".join("?" for _ in avec_droit) + ")))")
+        args = list(avec_droit)
     rows = conn.execute(
-        "SELECT statut, COUNT(*) n FROM pieces_annoncees GROUP BY statut"
-    ).fetchall()
+        "SELECT a.statut, COUNT(*) n FROM pieces_annoncees a WHERE 1" + filtre
+        + " GROUP BY a.statut", args).fetchall()
     par = {r["statut"]: r["n"] for r in rows}
+    # Les décisions se comptent par la colonne « decision », pas par le
+    # statut : un manque confirmé garde le statut « manquante » (la pièce
+    # manque toujours) et ne doit pas disparaître du compte des confirmés.
+    dec = {r["decision"]: r["n"] for r in conn.execute(
+        "SELECT a.decision, COUNT(*) n FROM pieces_annoncees a "
+        "WHERE a.decision IS NOT NULL" + filtre + " GROUP BY a.decision", args)}
     return {"manquantes": par.get("manquante", 0),
             "a_verifier": par.get("a_verifier", 0),
-            "confirmees": par.get("confirmee", 0),
-            "ignorees": par.get("ignoree", 0)}
+            "confirmees": dec.get("confirmee", 0),
+            "ignorees": dec.get("ignoree", 0),
+            "en_attente": (conn.execute(
+                "SELECT COUNT(*) n FROM pieces_annoncees a "
+                "WHERE a.decision IS NULL" + filtre, args
+            ).fetchone()["n"])}

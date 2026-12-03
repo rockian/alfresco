@@ -14,10 +14,20 @@ initialiserSession().then((u) => { appliquerDroits(u); }).catch(() => {});
    si vues.js ne se charge pas, l'onglet le dit au lieu de rester vide. */
 const chargerVues = (ensuite) => {
   if (window.KELI_VUES) { ensuite(); return; }
+  // Deux onglets ouverts avant la fin du chargement injecteraient le script
+  // deux fois : les écouteurs seraient posés deux fois, et un clic ferait
+  // deux envois. On met donc les appelants en attente, sans recharger.
+  if (window.KELI_VUES_ATTENTE) { window.KELI_VUES_ATTENTE.push(ensuite); return; }
+  window.KELI_VUES_ATTENTE = [ensuite];
   const s = document.createElement('script');
   s.src = '/static/vues.js';
-  s.onload = () => { window.KELI_VUES = true; ensuite(); };
+  s.onload = () => {
+    window.KELI_VUES = true;
+    window.KELI_VUES_ATTENTE.forEach((f) => f());
+    window.KELI_VUES_ATTENTE = null;
+  };
   s.onerror = () => {
+    window.KELI_VUES_ATTENTE = null;
     const zone = document.querySelector('.panel.active');
     if (zone) zone.insertAdjacentHTML('afterbegin',
       '<p class="msg err">Écran indisponible : le module n\'a pas pu être chargé. ' +
@@ -32,15 +42,16 @@ document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () 
   document.querySelectorAll('.panel').forEach((x) => x.classList.remove('active'));
   t.classList.add('active');
   $('#' + t.dataset.tab).classList.add('active');
-  if (t.dataset.tab === 'tableau') loadDashboard();
-  if (t.dataset.tab === 'parapheur') loadParapheur();
-  if (t.dataset.tab === 'reseau') loadReseau();
+  if (t.dataset.tab === 'tableau') chargerVues(() => loadDashboard());
+  if (t.dataset.tab === 'parapheur') chargerVues(() => loadParapheur());
+  if (t.dataset.tab === 'reseau') chargerVues(() => loadReseau());
   // les vues rares vivent dans vues.js, chargé à la première demande. Sans
   // cela, l'agent qui ouvre KELI le matin télécharge aussi l'écran de
   // configuration SMTP — sur une 3G, c'est du temps qu'il n'a pas.
   if (t.dataset.tab === 'echeances') chargerVues(() => loadEcheances());
   if (t.dataset.tab === 'courrier') chargerVues(() => loadCourrier());
-  if (t.dataset.tab === 'taxonomie') loadTaxonomie();
+  if (t.dataset.tab === 'taxonomie') chargerVues(() => {
+    loadTaxonomie(); });
 }));
 
 
@@ -387,73 +398,6 @@ document.addEventListener('click', async (ev) => {
 });
 
 /* ── Taxonomie : écran d'administration ───────────────────── */
-async function loadTaxonomie() {
-  const box = $('#types-liste');
-  const annee = new Date().getFullYear();
-  try {
-    const d = await api('/api/types');
-    const types = d.types || [];
-    box.innerHTML = types.map((t) => `
-      <div class="type-ligne${t.actif ? '' : ' inactif'}" data-code="${esc(t.code)}">
-        <div class="type-lib">
-          <strong>${esc(t.libelle)}</strong>
-          <em>${esc(t.prefixe)}/${annee}/${String(t.numero).padStart(4, '0')}</em>
-        </div>
-        <input class="type-prefixe" value="${esc(t.prefixe)}" maxlength="8"
-               aria-label="Préfixe de ${esc(t.libelle)}">
-        <button class="type-actif" data-actif="${t.actif}">
-          ${t.actif ? 'Désactiver' : 'Réactiver'}
-        </button>
-      </div>`).join('') || '<p class="hint">Aucun type.</p>';
-
-    box.querySelectorAll('.type-ligne').forEach((ligne) => {
-      const code = ligne.dataset.code;
-      ligne.querySelector('.type-actif').addEventListener('click', async (ev) => {
-        const actif = ev.target.dataset.actif === '1';
-        try {
-          await api('/api/types/' + code, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ actif: !actif }),
-          });
-          loadTaxonomie();
-          chargerTypes();
-        } catch (e) { alert(e.message); }
-      });
-      ligne.querySelector('.type-prefixe').addEventListener('change', async (ev) => {
-        try {
-          await api('/api/types/' + code, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ prefixe: ev.target.value.trim() }),
-          });
-          loadTaxonomie();
-        } catch (e) { alert(e.message); loadTaxonomie(); }
-      });
-    });
-  } catch (e) { box.innerHTML = '<p class="msg err">' + esc(e.message) + '</p>'; }
-}
-
-$('#type-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const f = ev.target;
-  const msg = $('#type-msg');
-  msg.className = 'msg';
-  msg.textContent = 'Création…';
-  try {
-    const t = await api('/api/types', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        code: f.code.value.trim().toLowerCase(),
-        libelle: f.libelle.value.trim(),
-        prefixe: f.prefixe.value.trim() || null,
-      }),
-    });
-    msg.textContent = 'Type « ' + t.libelle + ' » créé (préfixe ' + t.prefixe + ').';
-    f.reset();
-    loadTaxonomie();
-    chargerTypes();
-  } catch (e) { msg.className = 'msg err'; msg.textContent = e.message; }
-});
-
 /* ── Taxonomie : les types sont ceux que l'administration a retenus ── */
 async function chargerTypes() {
   const select = $('#depot-type');
@@ -502,39 +446,6 @@ $('#depot-form').addEventListener('submit', async (ev) => {
 });
 
 /* ── Tableau de bord + circuit ───────────────────────────── */
-async function loadDashboard() {
-  try {
-    const s = await api('/api/stats');
-    const st = s.par_statut || {};
-    $('#stats').innerHTML = [
-      ['Documents', s.documents],
-      ['Volume', (s.volume_octets / 1024).toFixed(1) + ' Ko'],
-      ['À traiter', st.recu || 0],
-      ['Visés', st.vise || 0],
-      ['Signés', st.signe || 0],
-      ['Entrées journal', s.piste_audit],
-    ].map(([k, v]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join('');
-
-    const data = await api('/api/records');
-    $('#record-list').innerHTML = data.resultats.map((d) => {
-      const nxt = NEXT[d.status];
-      return docCard(d) + (nxt ? `<div class="actions">
-        <button data-id="${d.id}" data-to="${nxt}">Passer à « ${LABEL[nxt]} »</button>
-      </div>` : '');
-    }).join('') || '<p class="hint">Aucun document.</p>';
-
-    document.querySelectorAll('.actions button').forEach((b) => b.addEventListener('click', async () => {
-      try {
-        await api('/api/records/' + b.dataset.id + '/transitions', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ vers: b.dataset.to }),
-        });
-        loadDashboard();
-      } catch (e) { alert(e.message); }
-    }));
-  } catch (e) { $('#record-list').innerHTML = '<p class="msg err">' + esc(e.message) + '</p>'; }
-}
-
 /* ── Synchronisation différentielle ──────────────────────── */
 $('#sync-btn').addEventListener('click', async () => {
   const msg = $('#sync-msg');
@@ -569,92 +480,4 @@ $('#hash-btn').addEventListener('click', async () => {
 /* ── Parapheur ───────────────────────────────────────────── */
 let P_SELECTED = null;
 
-async function loadParapheur() {
-  const box = $('#p-list');
-  box.innerHTML = '<p class="hint">Chargement…</p>';
-  try {
-    const data = await api('/api/parapheur/a-traiter');
-    if (!data.documents.length) {
-      box.innerHTML = '<p class="hint">Aucun document en attente de visa.</p>';
-      return;
-    }
-    box.innerHTML = data.documents.map((d) => `
-      <article class="doc" data-id="${d.id}">
-        <h3>${esc(d.title)}</h3>
-        <div class="ref">${esc(d.reference || '—')}</div>
-        ${filChaine(d.chaine)}
-        <div class="meta">
-          <span class="badge status">${esc(LABEL[d.status] || d.status)}</span>
-          <span>${d.visas} visa(s)</span>
-        </div>
-        <div class="actions">
-          <button data-visa="${d.id}">Apposer un visa sur ce document</button>
-          <button class="ghost" data-pdf="${d.id}">Annexe de visa</button>
-          <button class="ghost" data-bord="${d.id}">Bordereau (QR)</button>
-        </div>
-      </article>`).join('');
-
-    box.querySelectorAll('[data-visa]').forEach((b) => b.addEventListener('click', () => {
-      P_SELECTED = b.dataset.visa;
-      document.querySelectorAll('.doc').forEach((el) => el.classList.remove('selected'));
-      b.closest('.doc').classList.add('selected');
-      $('#p-msg').textContent = 'Document ' + P_SELECTED + ' sélectionné. Renseignez un visa ci-dessus.';
-      $('#p-visa-form').scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }));
-    box.querySelectorAll('[data-pdf]').forEach((b) => b.addEventListener('click',
-      () => window.open('/api/records/' + b.dataset.pdf + '/parapheur.pdf', '_blank')));
-    box.querySelectorAll('[data-bord]').forEach((b) => b.addEventListener('click',
-      () => window.open('/api/records/' + b.dataset.bord + '/bordereau.pdf', '_blank')));
-  } catch (e) {
-    box.innerHTML = '<p class="msg err">' + esc(e.message) + '</p>';
-  }
-}
-
-$('#p-visa-btn').addEventListener('click', async () => {
-  const msg = $('#p-msg');
-  msg.className = 'msg';
-  if (!P_SELECTED) { msg.className = 'msg err'; msg.textContent = 'Choisissez d\'abord un document ci-dessous.'; return; }
-  const body = {
-    role: $('#p-role').value,
-    signer_name: $('#p-name') ? $('#p-name').value.trim() : undefined,
-    signer_title: $('#p-title') ? $('#p-title').value.trim() || null : null,
-    type_visa: $('#p-type').value,
-  };
-  msg.textContent = 'Apposition…';
-  try {
-    const v = await api('/api/records/' + P_SELECTED + '/visas', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    msg.textContent = 'Visa apposé : ' + v.signer_name + ' (' + v.role + ') · empreinte ' + v.empreinte.slice(0, 12) + '…';
-    loadParapheur();
-  } catch (e) { msg.className = 'msg err'; msg.textContent = e.message; }
-});
-
-
 /* ── Lecteur réseau ──────────────────────────────────────── */
-async function loadReseau() {
-  const origin = location.origin;
-  const host = location.hostname;
-  $('#x-win').textContent = 'net use Z: ' + origin + '/dav /persistent:yes';
-  $('#x-mac').textContent = 'Finder → Aller → Se connecter au serveur → ' + origin + '/dav';
-  $('#x-lin').textContent = 'sudo mount -t davfs ' + origin + '/dav /mnt/keli';
-  try {
-    const d = await api('/api/arborescence');
-    const h = d.hotfolder;
-    if (h) {
-      $('#hot-state').innerHTML = [
-        ['État', h.actif ? 'actif' : 'arrêté'],
-        ['Traités', h.traites],
-        ['Échecs', h.echecs],
-      ].map(([k, v]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join('');
-      $('#hot-path').textContent = 'Dossier surveillé : ' + h.chemin;
-    } else {
-      $('#hot-state').innerHTML = '<p class="hint">Veilleur désactivé.</p>';
-    }
-    $('#arbo').innerHTML = d.dossiers.length
-      ? d.dossiers.map((p) => `<div class="branch" style="padding-left:${(p.split('/').length - 1) * 18 + 8}px">
-          📁 ${esc(p)}</div>`).join('')
-      : '<p class="hint">Aucun dossier.</p>';
-  } catch (e) { $('#arbo').innerHTML = '<p class="msg err">' + esc(e.message) + '</p>'; }
-}

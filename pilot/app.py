@@ -45,6 +45,7 @@ import webdav
 import qrdecode
 import agent
 import annonces
+import relances
 import auth
 import echeances
 import llm
@@ -182,17 +183,41 @@ CREATE TABLE IF NOT EXISTS pieces_annoncees (
     annoncees   INTEGER NOT NULL DEFAULT 0,
     recues      INTEGER NOT NULL DEFAULT 0,
     -- « manquante » (annonce certaine, pièce absente) · « a_verifier »
-    -- (annonce probable ou renommage probable) · « confirmee » (l'agent a
-    -- constaté l'absence) · « ignoree » (l'agent a dit que tout était là)
+    -- (annonce probable ou renommage probable) · « ignoree » (l'agent a dit
+    -- que tout était là). Le STATUT dit où en est le dossier ; la DÉCISION
+    -- dit ce que l'agent en a fait, et les deux ne se confondent pas : un
+    -- manque confirmé reste un manque — la pièce n'est toujours pas arrivée.
     statut      TEXT NOT NULL DEFAULT 'manquante',
+    decision    TEXT,
     niveau      TEXT NOT NULL,
     manquantes  TEXT NOT NULL DEFAULT '[]',
     source      TEXT,
     regle       TEXT,
     constate_le TEXT NOT NULL,
     traite_le   TEXT,
-    traite_par  TEXT
+    traite_par  TEXT,
+    -- combien de fois on a réclamé cette pièce, et quand pour la dernière
+    -- fois. Deux colonnes et non un compteur dans une autre table : c'est au
+    -- même endroit que le manque qu'on veut savoir s'il a été relancé.
+    nb_relances INTEGER NOT NULL DEFAULT 0,
+    derniere_relance TEXT
 );
+
+-- Les relances parties, avec leur auteur et leur motif. Une relance est un
+-- acte administratif : elle se relit, elle ne s'efface pas.
+CREATE TABLE IF NOT EXISTS relances (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    annonce_id  INTEGER,
+    record_id   INTEGER,
+    destinataire TEXT NOT NULL,
+    sujet       TEXT NOT NULL,
+    niveau      TEXT NOT NULL,
+    envoyee_le  TEXT NOT NULL,
+    envoyee_par TEXT NOT NULL,
+    etat        TEXT NOT NULL,      -- envoye | echec
+    motif       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_relances_annonce ON relances(annonce_id);
 CREATE INDEX IF NOT EXISTS idx_annoncees_statut ON pieces_annoncees(statut);
 CREATE INDEX IF NOT EXISTS idx_annoncees_record ON pieces_annoncees(record_id);
 
@@ -342,6 +367,27 @@ def init_db(db_path: str) -> None:
                          "ON courriels(accuse_etat, accuse_prochain)")
             conn.commit()
             print("[keli] migration : file de reprise des accusés ajoutée")
+        # migration : le suivi des relances sur chaque manque
+        acols = {r["name"] for r in conn.execute("PRAGMA table_info(pieces_annoncees)")}
+        if "nb_relances" not in acols:
+            conn.execute("ALTER TABLE pieces_annoncees ADD COLUMN nb_relances "
+                         "INTEGER NOT NULL DEFAULT 0")
+            conn.execute("ALTER TABLE pieces_annoncees ADD COLUMN derniere_relance TEXT")
+            conn.commit()
+            print("[keli] migration : suivi des relances ajouté")
+        # migration : la décision de l'agent, distincte du statut du dossier.
+        # Une base créée avant cette colonne récupère ses décisions passées
+        # depuis l'ancien statut, si bien qu'aucun historique ne se perd.
+        acols = {r["name"] for r in conn.execute("PRAGMA table_info(pieces_annoncees)")}
+        if "decision" not in acols:
+            conn.execute("ALTER TABLE pieces_annoncees ADD COLUMN decision TEXT")
+            conn.execute("UPDATE pieces_annoncees SET decision='ignoree' "
+                         "WHERE statut='ignoree'")
+            conn.execute("UPDATE pieces_annoncees SET decision='confirmee', "
+                         "statut=CASE WHEN niveau='certain' THEN 'manquante' "
+                         "ELSE 'a_verifier' END WHERE statut='confirmee'")
+            conn.commit()
+            print("[keli] migration : décision des annonces séparée du statut")
         # migration : rattraper la liaison courriel ↔ documents sur les bases
         # existantes, à partir du JSON déjà stocké (idempotent)
         deja = conn.execute("SELECT COUNT(*) n FROM courriel_documents").fetchone()["n"]
@@ -1193,6 +1239,83 @@ def deposer_courriel(conn: sqlite3.Connection, message: dict,
             "deja_vu": False, "accuse": accuse, "manque": manque}
 
 
+# ─────────────────────────────────────────── relances
+
+def envoyer_relance(conn: sqlite3.Connection, annonce_id: int, niveau: str,
+                    acteur: str) -> dict:
+    """Prépare, envoie, consigne — dans cet ordre, et jamais à moitié.
+
+    Trois refus avant l'envoi, et chacun a sa raison :
+      * le manque doit avoir été CONFIRMÉ. Relancer sur un dossier « à
+        vérifier », c'est réclamer une pièce qu'on n'a pas constatée absente ;
+      * il faut une adresse. On n'invente pas un destinataire, et on ne
+        l'écrit pas « à qui de droit » ;
+      * il faut un relais configuré. Un envoi qui échoue faute de relais
+        n'apprend rien à personne et laisse une trace d'échec inutile — on
+        refuse AVANT de composer.
+
+    Ce qui part est la lettre ; ce qui reste est la trace. Si l'envoi échoue,
+    on l'enregistre aussi : une relance ratée doit se voir, sinon l'agent
+    croit avoir relancé et le dossier attend encore deux semaines.
+    """
+    # La même source que l'écran : `pieces_dues` calcule l'âge, le niveau et
+    # le destinataire. Recalculer ces trois choses ici en aurait fait une
+    # seconde vérité — et elles ont divergé au premier essai (le destinataire
+    # manquait, l'envoi a refusé).
+    d = next((x for x in relances.pieces_dues(conn) if x["id"] == annonce_id), None)
+    if d is None:
+        row = conn.execute("SELECT id FROM pieces_annoncees WHERE id=?",
+                           (annonce_id,)).fetchone()
+        if not row:
+            raise KeyError(f"annonce {annonce_id} introuvable")
+        raise ValueError("le manque n'a pas été confirmé : rien à réclamer")
+    if not d.get("manquantes"):
+        raise ValueError("aucune pièce nommée : rien à réclamer")
+
+    cfg = smtp_out.config(conn)
+    if not cfg.get("configure"):
+        raise ValueError("relais non configuré : la relance ne peut pas partir")
+    ok, motif = smtp_out.destinataire_acceptable(
+        d.get("expediteur") or "", cfg.get("expediteur", ""))
+    if not ok:
+        raise ValueError(f"destinataire refusé — {motif}")
+
+    lettre = relances.rediger(d, niveau)
+    courriel = smtp_out.composer(cfg, lettre["destinataire"], lettre["sujet"],
+                                 [r for r in [d.get("reference")] if r],
+                                 message_id_origine=d.get("message_id") or "",
+                                 corps=lettre["corps"],
+                                 sujet_impose=lettre["sujet"])
+    try:
+        resultat = smtp_out.envoyer(cfg, courriel, lettre["destinataire"])
+        etat, motif_echec = ("envoye", "") if resultat.ok else \
+            ("echec", f"{resultat.motif}" +
+             (f" — {resultat.detail}" if resultat.detail else ""))
+    except Exception as exc:            # une composition cassée se dit
+        etat, motif_echec = "echec", f"composition : {exc}"[:200]
+
+    maintenant = now_iso()
+    conn.execute(
+        """INSERT INTO relances(annonce_id, record_id, destinataire, sujet,
+                                niveau, envoyee_le, envoyee_par, etat, motif)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (annonce_id, d.get("record_id"), lettre["destinataire"], lettre["sujet"],
+         niveau, maintenant, acteur, etat, motif_echec[:240]))
+    if etat == "envoye":
+        conn.execute("UPDATE pieces_annoncees SET nb_relances=nb_relances+1, "
+                     "derniere_relance=? WHERE id=?", (maintenant, annonce_id))
+    audit(conn, d.get("record_id"),
+          "relance_envoyee" if etat == "envoye" else "relance_echouee", acteur,
+          f"{lettre['destinataire']} — {relances.NIVEAUX[niveau][0]} de "
+          f"{', '.join(d['manquantes'])[:100]}"
+          + ("" if etat == "envoye" else f" — {motif_echec[:80]}"))
+    conn.commit()
+    return {"id": conn.execute("SELECT last_insert_rowid() i").fetchone()["i"],
+            "etat": etat, "motif": motif_echec, "niveau": niveau,
+            "destinataire": lettre["destinataire"], "sujet": lettre["sujet"],
+            "manquantes": d["manquantes"]}
+
+
 # ─────────────────────────────────────────── pièces annoncées
 
 def enregistrer_annonce(conn: sqlite3.Connection, message_id: str,
@@ -1256,7 +1379,12 @@ def liste_annonces(conn: sqlite3.Connection, statut: str | None = None,
               FROM pieces_annoncees a
               LEFT JOIN courriels c ON c.message_id = a.message_id
               {where}
-             ORDER BY a.constate_le DESC LIMIT ?""", args + [limite]).fetchall()
+             -- les dossiers à trancher d'abord, puis les tranchés du plus
+             -- récent au plus ancien. L'écran n'a pas à faire ce tri, et le
+             -- faire côté serveur évite qu'un historique volumineux chasse
+             -- de la liste le dossier qui attend encore.
+             ORDER BY (a.decision IS NULL) DESC, COALESCE(a.traite_le, a.constate_le) DESC
+             LIMIT ?""", args + [limite]).fetchall()
     sortie = []
     for r in rows:
         d = dict(r)
@@ -1264,6 +1392,15 @@ def liste_annonces(conn: sqlite3.Connection, statut: str | None = None,
             d["manquantes"] = json.loads(d.get("manquantes") or "[]")
         except ValueError:
             d["manquantes"] = []
+        # ce que le dossier attend, dit une fois et au bon endroit
+        if d.get("decision") == "confirmee":
+            d["attente"] = "manque confirmé — pièce toujours attendue"
+        elif d.get("statut") == "ignoree":
+            d["attente"] = "fausse alerte du contrôle"
+        elif d.get("statut") == "manquante":
+            d["attente"] = "la pièce annoncée manque"
+        else:
+            d["attente"] = "à vérifier par l'agent"
         sortie.append(d)
     return sortie
 
@@ -1280,13 +1417,28 @@ def traiter_annonce(conn: sqlite3.Connection, annonce_id: int, decision: str,
     """
     if decision not in ("confirmee", "ignoree"):
         raise ValueError("décision invalide : confirmee ou ignoree")
+    # statut et décision ne sont pas la même chose : un dossier « manquante »
+    # qu'on confirme doit RESTER « manquante » (la pièce manque toujours) et
+    # garder sa liste de pièces ; seule sa décision est prise. Écraser le
+    # statut faisait disparaître de l'historique le nom de ce qui manque —
+    # c'est-à-dire l'information qu'on venait de relire.
     row = conn.execute("SELECT * FROM pieces_annoncees WHERE id=?",
                        (annonce_id,)).fetchone()
     if not row:
         raise KeyError(f"annonce {annonce_id} introuvable")
+    # Un dossier déjà tranché ne se tranche pas deux fois : sinon on perd la
+    # trace de qui a décidé quoi, et l'historique devient un brouillon. Pour
+    # revenir sur une décision, la voie est le journal d'audit, pas ce bouton.
+    if row["decision"]:
+        raise ValueError(f"annonce {annonce_id} déjà tranchée "
+                         f"({row['decision']} par {row['traite_par']})")
+    # Le statut ne change que si l'agent a dit que la machine s'était trompée :
+    # un manque confirmé reste un manque, et sa liste de pièces reste lisible.
+    statut = "ignoree" if decision == "ignoree" else row["statut"]
     conn.execute(
-        "UPDATE pieces_annoncees SET statut=?, traite_le=?, traite_par=? WHERE id=?",
-        (decision, now_iso(), acteur, annonce_id))
+        "UPDATE pieces_annoncees SET statut=?, decision=?, traite_le=?, traite_par=? "
+        "WHERE id=?",
+        (statut, decision, now_iso(), acteur, annonce_id))
     manquantes = json.loads(row["manquantes"] or "[]")
     audit(conn, row["record_id"],
           "annonce_" + ("confirmee" if decision == "confirmee" else "infirmee"),
@@ -1295,8 +1447,16 @@ def traiter_annonce(conn: sqlite3.Connection, annonce_id: int, decision: str,
            else f"faux positif du contrôle : {', '.join(manquantes)[:140]}")
           + (f" — {note[:80]}" if note else ""))
     conn.commit()
-    return dict(conn.execute("SELECT * FROM pieces_annoncees WHERE id=?",
-                             (annonce_id,)).fetchone())
+    # la ligne telle que l'API la rend ailleurs : « manquantes » est une liste,
+    # pas la chaîne JSON stockée. Deux formes pour la même donnée obligent le
+    # client à connaître le stockage — et il finirait par se tromper.
+    rendu = dict(conn.execute("SELECT * FROM pieces_annoncees WHERE id=?",
+                              (annonce_id,)).fetchone())
+    try:
+        rendu["manquantes"] = json.loads(rendu.get("manquantes") or "[]")
+    except ValueError:
+        rendu["manquantes"] = []
+    return rendu
 
 
 # ─────────────────────────────────────────── accusé de réception
@@ -1882,6 +2042,50 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 with connect(self.db_path) as conn:
                     return self._json(200, {"types": liste_types(conn)})
+            if path == "/api/relances":
+                # Ce qui reste dû, et ce qui est déjà parti. Lecture ouverte
+                # à qui peut rechercher : un manque que seul l'administrateur
+                # voit n'est jamais réclamé.
+                if self._require("rechercher") is None:
+                    return
+                with connect(self.db_path) as conn:
+                    avec_droit = [c for c, r in auth.CLASS_RANK.items()
+                                  if r <= auth.CLASS_RANK[auth.max_classification(
+                                      self._current_user())]]
+                    dues = [d for d in relances.pieces_dues(conn)
+                            if (d.get("classification") or "public") in avec_droit]
+                    return self._json(200, {
+                        "dues": dues,
+                        "historique": relances.relances_faites(conn, 50),
+                        "etat": relances.etat(conn),
+                    })
+            if path == "/api/relances/apercu":
+                # La lettre, telle qu'elle partira. L'agent la relit avant de
+                # décider : une relance qu'on n'a pas lue ne s'envoie pas.
+                if self._require("rechercher") is None:
+                    return
+                annonce_id = int((qs.get("annonce") or ["0"])[0])
+                niveau = (qs.get("niveau") or ["premiere"])[0]
+                with connect(self.db_path) as conn:
+                    dues = {d["id"]: d for d in relances.pieces_dues(conn)}
+                    d = dues.get(annonce_id)
+                    if not d:
+                        return self._err(404, "aucun manque confirmé pour ce dossier")
+                    # le cloisonnement vaut pour la LETTRE aussi : elle cite
+                    # l'objet du dossier et la pièce manquante. La liste était
+                    # filtrée, l'aperçu ne l'était pas — une habilitation qui
+                    # ne protège que l'écran de liste ne protège rien.
+                    rec = conn.execute("SELECT classification FROM records "
+                                       "WHERE id=?", (d.get("record_id"),)).fetchone() \
+                        if d.get("record_id") else None
+                    if rec and not auth.can(self._current_user(), "lire",
+                                            {"classification": rec["classification"]}):
+                        return self._err(403, "dossier hors de votre habilitation")
+                    try:
+                        lettre = relances.rediger(d, niveau)
+                    except ValueError as exc:
+                        return self._err(400, str(exc))
+                return self._json(200, lettre)
             if path == "/api/annonces":
                 # Les dossiers dont une pièce annoncée n'est pas arrivée.
                 # Lecture ouverte à tout compte qui peut rechercher : ce n'est
@@ -1897,7 +2101,6 @@ class Handler(BaseHTTPRequestHandler):
                     avec_droit = [c for c, r in auth.CLASS_RANK.items()
                                   if r <= auth.CLASS_RANK[auth.max_classification(
                                       self._current_user())]]
-                    marks = ",".join("?" for _ in avec_droit)
                     # le cloisonnement s'applique ici comme ailleurs : un
                     # dossier confidentiel ne se signale pas à un lecteur
                     lignes = []
@@ -1910,12 +2113,10 @@ class Handler(BaseHTTPRequestHandler):
                                 (a["record_id"],)).fetchone()
                         if rec and rec["classification"] not in avec_droit:
                             continue
-                        a["attente"] = "la pièce annoncée manque" if a["statut"] == "manquante" \
-                            else "à vérifier par l'agent"
                         lignes.append(a)
                     return self._json(200, {
                         "annonces": lignes,
-                        "etat": annonces.etat(conn),
+                        "etat": annonces.etat(conn, avec_droit),
                         "statut": statut,
                     })
             if path == "/api/courriels":
@@ -2473,6 +2674,34 @@ class Handler(BaseHTTPRequestHandler):
                         "SELECT * FROM types_document WHERE code=?",
                         (m.group(1),)).fetchone())
                 return self._json(200, type_maj)
+            m = re.fullmatch(r"/api/relances/(\d+)/envoyer", path)
+            if m:
+                # Envoyer une relance engage la parole du service : c'est un
+                # acte de bureau d'ordre, pas une lecture. Le nom de l'agent
+                # part avec la trace, et c'est lui qui répond de la lettre.
+                user = self._require("deposer")
+                if user is None:
+                    return
+                p = self._json_body()
+                niveau = (p.get("niveau") or "premiere").strip()
+                with connect(self.db_path) as conn:
+                    # relancer un dossier qu'on n'a pas le droit de lire
+                    # reviendrait à écrire à son sujet : même cloisonnement.
+                    d0 = next((x for x in relances.pieces_dues(conn)
+                               if x["id"] == int(m.group(1))), None)
+                    rec = conn.execute("SELECT classification FROM records "
+                                       "WHERE id=?", (d0.get("record_id"),)).fetchone() \
+                        if d0 and d0.get("record_id") else None
+                    if rec and not auth.can(user, "lire",
+                                            {"classification": rec["classification"]}):
+                        return self._err(403, "dossier hors de votre habilitation")
+                    try:
+                        return self._json(200, envoyer_relance(
+                            conn, int(m.group(1)), niveau, user["username"]))
+                    except KeyError as exc:
+                        return self._err(404, str(exc).strip("'\""))
+                    except ValueError as exc:
+                        return self._err(400, str(exc))
             m = re.fullmatch(r"/api/annonces/(\d+)/trancher", path)
             if m:
                 # Trancher est un acte de bureau d'ordre : constater qu'une

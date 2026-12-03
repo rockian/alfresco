@@ -238,7 +238,8 @@ def empeche_par_entete(message: dict) -> str:
 
 def composer(config_smtp: dict, destinataire: str, sujet_origine: str,
              references: list[str], message_id_origine: str = "",
-             accusé_de: str = "") -> EmailMessage:
+             accusé_de: str = "", corps: str = "",
+             sujet_impose: str = "") -> EmailMessage:
     """Le message d'accusé, prêt à partir.
 
     Texte brut uniquement : ni HTML, ni image, ni pixel de suivi. Un accusé
@@ -250,17 +251,32 @@ def composer(config_smtp: dict, destinataire: str, sujet_origine: str,
     msg["From"] = formataddr(("Bureau d'ordre", expediteur))
     msg["To"] = destinataire
     sujet = (sujet_origine or "votre envoi").strip()
-    msg["Subject"] = f"Re: {sujet}" if not sujet.lower().startswith("re:") else sujet
+    # une relance porte son propre objet, calculé par `relances.rediger` :
+    # « Relance — … », « Dernier rappel — … ». On ne le dérive pas ici.
+    msg["Subject"] = (sujet_impose or
+                      (f"Re: {sujet}" if not sujet.lower().startswith("re:") else sujet))
     msg["Date"] = formatdate(localtime=False)
     msg["Message-ID"] = make_msgid(domain=_domaine(expediteur) or "keli.local")
     if message_id_origine:
         msg["In-Reply-To"] = message_id_origine
         # le fil du correspondant reste lisible dans son logiciel de courrier
         msg["References"] = message_id_origine
-    # un accusé est lui-même un message automatique : le dire évite qu'un
-    # autre serveur nous réponde à notre tour
-    msg["Auto-Submitted"] = "auto-replied"
-    msg["X-KELI-Accuse"] = "1"
+    # Un accusé est un message automatique : le dire évite qu'un autre serveur
+    # nous réponde à notre tour. Une RELANCE ne l'est pas — elle est écrite
+    # et signée par un agent. La déclarer automatique serait un mensonge
+    # d'en-tête, et certains serveurs filtrent justement ces messages-là :
+    # c'est la relance sérieuse qui finirait en indésirable.
+    if corps:
+        msg["X-KELI-Relance"] = "1"
+    else:
+        msg["Auto-Submitted"] = "auto-replied"
+        msg["X-KELI-Accuse"] = "1"
+
+    # Un corps fourni vient d'un module qui l'a rédigé et justifié (les
+    # relances) : on ne le recompose pas, on le transmet tel quel.
+    if corps:
+        msg.set_content(corps, charset="utf-8", cte="quoted-printable")
+        return msg
 
     lignes = [
         "Monsieur, Madame,",
