@@ -1,0 +1,168 @@
+/* ── Écran de connexion & bandeau d'identité ─────────────── */
+
+#voile-connexion {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  padding: 1.25rem;
+  background: radial-gradient(circle at 50% 0%, #123 0%, #0a1118 70%);
+}
+
+#voile-connexion form {
+  width: min(23rem, 100%);
+  display: grid;
+  gap: 0.9rem;
+  padding: 1.6rem 1.4rem;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.045);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+}
+
+.marque-connexion {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 0.3rem;
+}
+
+.marque-connexion h2 {
+  margin: 0;
+  font-size: 1.35rem;
+  letter-spacing: 0.14em;
+}
+
+.marque-connexion p {
+  margin: 0.1rem 0 0;
+  font-size: 0.72rem;
+  opacity: 0.6;
+}
+
+#voile-connexion label {
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  opacity: 0.92;
+}
+
+#voile-connexion input {
+  padding: 0.72rem 0.8rem;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(0, 0, 0, 0.3);
+  color: inherit;
+  font-size: 1rem; /* ≥16px : empêche le zoom iOS au focus */
+}
+
+#voile-connexion input:focus {
+  outline: 2px solid #4ad3a8;
+  outline-offset: 1px;
+}
+
+#cx-go {
+  padding: 0.78rem;
+  border: 0;
+  border-radius: 9px;
+  background: linear-gradient(180deg, #4ad3a8, #2fa985);
+  color: #04140f;
+  font-weight: 650;
+  font-size: 0.95rem;
+  cursor: pointer;
+}
+
+#cx-go:disabled { opacity: 0.6; cursor: progress; }
+
+.note-connexion {
+  margin: 0.2rem 0 0;
+  font-size: 0.68rem;
+  line-height: 1.45;
+  opacity: 0.55;
+}
+
+/* ── Bandeau d'identité ───────────────────────────────────── */
+#barre-identite {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.74rem;
+}
+
+#barre-identite .qui {
+  display: grid;
+  text-align: right;
+  line-height: 1.25;
+}
+
+#barre-identite .qui em {
+  font-style: normal;
+  font-size: 0.64rem;
+  opacity: 0.62;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+#btn-deconnexion {
+  padding: 0.34rem 0.6rem;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: transparent;
+  color: inherit;
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+#btn-deconnexion:hover { background: rgba(255, 255, 255, 0.09); }
+
+@media (max-width: 520px) {
+  #barre-identite .qui em { display: none; }
+  #barre-identite .qui { font-size: 0.7rem; }
+}
+
+/* ── Boîte aux lettres ───────────────────────────────────── */
+.etat-courrier{display:flex;align-items:center;gap:9px;padding:10px 12px;
+  border-radius:9px;border:1px solid var(--line);background:rgba(0,0,0,.22);
+  font-size:.82rem}
+.etat-courrier .pastille{width:9px;height:9px;border-radius:50%;flex:0 0 auto}
+.etat-courrier.actif .pastille{background:#4ad3a8;box-shadow:0 0 0 3px rgba(74,211,168,.18)}
+.etat-courrier.inactif .pastille{background:#8fa89b}
+.etat-courrier.actif{border-color:rgba(74,211,168,.35)}
+
+.courriel{padding:10px 0;border-bottom:1px solid var(--line)}
+.courriel:last-child{border-bottom:0}
+.courriel.ignore{opacity:.55}
+.courriel-exp{font-size:.74rem;color:#8fa89b;letter-spacing:.03em}
+.courriel-suj{font-size:.92rem;margin:.16rem 0}
+.courriel-dat{font-size:.7rem;color:#8fa89b}
+
+#eml-form{display:grid;gap:.7rem}
+#eml-form input[type=file]{padding:9px;font-size:.8rem}
+#courrier-adresse{font-size:.78rem}
+.doc .dossier{color:#8fa89b;font-size:.72rem}
+
+/* ── Formulaire à trois champs ───────────────────────────── */
+.trois{display:grid;gap:.8rem}
+@media (min-width:640px){.trois{grid-template-columns:1fr 1.6fr 1fr;align-items:end}}
+.plus{margin-top:.9rem;border-top:1px solid var(--line);padding-top:.7rem}
+.plus summary{cursor:pointer;font-size:.8rem;color:#8fa89b;list-style:none}
+.plus summary::-webkit-details-marker{display:none}
+.plus summary::before{content:'▸ ';}
+.plus[open] summary::before{content:'▾ ';}
+.plus .grid{margin-top:.8rem}
+.trois input[type=file]{font-size:.78rem;padding:9px}
+
+/* ── Écran de taxonomie ──────────────────────────────────── */
+.type-ligne{display:grid;grid-template-columns:1fr 5.5rem auto;gap:.5rem;
+  align-items:center;padding:.55rem 0;border-bottom:1px solid var(--line)}
+.type-ligne:last-child{border-bottom:0}
+.type-ligne.inactif{opacity:.45}
+.type-lib{display:grid;line-height:1.25}
+.type-lib strong{font-size:.88rem;font-weight:600}
+.type-lib em{font-style:normal;font-size:.68rem;color:#8fa89b;
+  font-family:ui-monospace,monospace}
+.type-prefixe{padding:.36rem .45rem !important;font-size:.8rem;text-align:center;
+  font-family:ui-monospace,monospace}
+.type-ligne button{padding:.36rem .55rem;font-size:.72rem;width:auto}
+#type-form .grid{grid-template-columns:1fr}

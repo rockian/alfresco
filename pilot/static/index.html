@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KELI — Gestion documentaire</title>
+<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/auth.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="logo" aria-hidden="true">◈</span>
+    <div>
+      <h1>KELI</h1>
+      <p class="tag">Noyau documentaire souverain — pilote</p>
+    </div>
+  </div>
+  <div class="net" id="net" title="Poids de l'application (interface + code)">⚡ <span id="net-size">…</span></div>
+</header>
+
+<nav class="tabs" role="tablist">
+  <button class="tab" data-tab="echeances" role="tab" id="tab-echeances">Échéances</button>
+  <button class="tab active" data-tab="recherche" role="tab">Rechercher</button>
+  <button class="tab" data-tab="depot" role="tab">Déposer</button>
+  <button class="tab" data-tab="parapheur" role="tab">Parapheur</button>
+  <button class="tab" data-tab="tableau" role="tab">Tableau de bord</button>
+  <button class="tab" data-tab="reseau" role="tab">Lecteur réseau</button>
+  <button class="tab" data-tab="courrier" role="tab">Boîte aux lettres</button>
+  <button class="tab" data-tab="taxonomie" role="tab" id="tab-taxonomie">Taxonomie</button>
+  <button class="tab" data-tab="sync" role="tab">Synchronisation</button>
+</nav>
+
+<main>
+  <!-- ÉCHÉANCES : ce qui attend quelqu'un, et depuis quand.
+       C'est le premier écran du matin : il ne demande rien, il montre. -->
+  <section id="echeances" class="panel">
+    <div class="card">
+      <h2>Ce qui attend quelqu'un</h2>
+      <p class="hint" id="ech-resume">Chargement…</p>
+      <div id="ech-retard" class="ech-bloc"></div>
+      <div id="ech-proche" class="ech-bloc"></div>
+    </div>
+    <div class="card">
+      <h2>La file de travail</h2>
+      <p class="hint">Classée par priorité. Chaque score s'explique par ses
+        facteurs : un chef de service qui n'est pas d'accord corrige un
+        facteur, il ne jette pas le tableau.</p>
+      <div id="ech-file"></div>
+    </div>
+    <div class="card" id="ech-delais-carte" hidden>
+      <h2>Les délais, réglés par l'administration</h2>
+      <p class="hint">Ce ne sont pas des constantes du logiciel : une demande
+        d'agrément et un marché ne se traitent pas dans le même temps. Changer
+        un délai change ce qui est « en retard » — l'opération est tracée.</p>
+      <div id="ech-delais"></div>
+      <p id="ech-delais-msg" class="msg"></p>
+    </div>
+  </section>
+
+  <!-- RECHERCHE -->
+  <section id="recherche" class="panel active">
+    <form id="search-form" class="searchbar" autocomplete="off">
+      <input id="q" type="search" placeholder="Rechercher : « arrivee », « Ogooue », « circuit »…"
+             aria-label="Rechercher un document">
+      <select id="classif" aria-label="Niveau d'habilitation">
+        <option value="public">Public</option>
+        <option value="interne" selected>Interne</option>
+        <option value="confidentiel">Confidentiel</option>
+      </select>
+      <button type="submit">Chercher</button>
+    </form>
+    <p class="hint">La recherche ignore les accents et la casse. « arrivee » trouve « arrivée ».</p>
+    <div id="results"></div>
+  </section>
+
+  <!-- DEPOT : trois champs, le reste est déduit -->
+  <section id="depot" class="panel">
+    <form id="depot-form" class="card">
+      <h2>Enregistrer une pièce</h2>
+      <p class="hint">Trois renseignements suffisent. La référence, le dossier et la
+        date sont attribués automatiquement.</p>
+      <div class="trois">
+        <label>Type de pièce
+          <select name="doc_type" id="depot-type" required></select>
+        </label>
+        <label>Objet <input name="title" required placeholder="Demande d'agrément…"></label>
+        <label>Pièce jointe <input name="file" type="file"></label>
+      </div>
+      <button type="submit">Enregistrer</button>
+      <p id="depot-msg" class="msg"></p>
+
+      <details class="plus">
+        <summary>Renseignements complémentaires (facultatifs)</summary>
+        <div class="grid">
+          <label>Correspondant <input name="correspondent" placeholder="Ministère, société…"></label>
+          <label>Date du document <input name="doc_date" type="date"></label>
+          <label>Référence imposée <input name="reference" placeholder="laisser vide"></label>
+          <label>Classification
+            <select name="classification">
+              <option value="public">Public</option>
+              <option value="interne" selected>Interne</option>
+              <option value="confidentiel">Confidentiel</option>
+            </select>
+          </label>
+        </div>
+        <label>Résumé indexé
+          <textarea name="body" rows="3" placeholder="Texte cherché plus tard"></textarea>
+        </label>
+      </details>
+    </form>
+  </section>
+
+  <!-- PARAPHEUR -->
+  <section id="parapheur" class="panel">
+    <div class="card">
+      <h2>Chaîne de validation</h2>
+      <p class="hint">Apposer un visa produit un PDF <em>visible</em> : paraphe, nom,
+         fonction, horodatage et empreinte. Le visa du signataire fait passer le
+         document au statut « signé » automatiquement.</p>
+      <div id="p-visa-form">
+        <div class="grid">
+          <label>Rôle
+            <select id="p-role">
+              <option value="viseur">Viseur</option>
+              <option value="signataire">Signataire</option>
+            </select>
+          </label>
+          <label>Nom et prénom <input id="p-name" placeholder="Marie-Thérèse Ondo"></label>
+          <label>Fonction <input id="p-title" placeholder="Chef de service courrier"></label>
+          <label>Type de visa
+            <select id="p-type">
+              <option value="electronique">Électronique (paraphe apposé)</option>
+              <option value="papier">Papier (signature à l'encre, rattachée par QR)</option>
+            </select>
+          </label>
+        </div>
+        <label>Paraphe scanné (PNG, facultatif)
+          <input id="p-sign" type="file" accept="image/png">
+        </label>
+        <button id="p-visa-btn" type="button">Apposer le visa</button>
+        <p id="p-msg" class="msg"></p>
+      </div>
+    </div>
+    <h2>Documents en attente</h2>
+    <div id="p-list"></div>
+  </section>
+
+  <!-- TABLEAU DE BORD -->
+  <section id="tableau" class="panel">
+    <div id="stats" class="statgrid"></div>
+    <h2>Circuit de validation</h2>
+    <p class="hint">Reçu → en traitement → visé → signé → archivé. Chaque étape est journalisée.</p>
+    <div id="record-list"></div>
+  </section>
+
+  <!-- LECTEUR RÉSEAU -->
+  <section id="reseau" class="panel">
+    <div class="card">
+      <h2>Monter KELI comme un lecteur réseau</h2>
+      <p class="hint">Inutile d'ouvrir un navigateur : le dossier apparaît dans
+         l'Explorateur Windows ou le Finder. L'agent enregistre depuis Word avec
+         Ctrl+S, exactement comme dans un dossier partagé.</p>
+      <div class="xgrid">
+        <div class="xrow"><b>Windows</b><code id="x-win"></code></div>
+        <div class="xrow"><b>macOS</b><code id="x-mac"></code></div>
+        <div class="xrow"><b>Linux</b><code id="x-lin"></code></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Dossier surveillé (scanner)</h2>
+      <p class="hint">La photocopieuse dépose « Scan vers dossier partagé ».
+         KELI ingère automatiquement et range dans « Courrier Arrivée ».</p>
+      <div id="hot-state" class="statgrid"></div>
+      <p id="hot-path" class="mono"></p>
+    </div>
+    <div class="card">
+      <h2>Arborescence</h2>
+      <div id="arbo"></div>
+    </div>
+  </section>
+
+  <!-- SYNCHRONISATION -->
+  <section id="sync" class="panel">
+    <div class="card">
+      <h2>Liaison à faible débit</h2>
+      <p>Seuls les documents modifiés depuis la dernière synchronisation sont transmis.
+         Utile en VSAT ou en 3G saturée : quelques kilo-octets au lieu de dizaines de mégaoctets.</p>
+      <div class="grid">
+        <label>Depuis (curseur) <input id="sync-since" value="1970-01-01T00:00:00Z"></label>
+        <label>&nbsp;<button id="sync-btn" type="button">Synchroniser</button></label>
+      </div>
+      <p id="sync-msg" class="msg"></p>
+    </div>
+    <h2>Preuve d'intégrité</h2>
+    <div class="card">
+      <p>Chaque fichier déposé reçoit une empreinte SHA‑256 : toute altération, même d'un octet,
+         est détectable. C'est la base de la valeur probante exigée dans une administration.</p>
+      <div class="grid">
+        <label>Identifiant du document <input id="hash-id" type="number" min="1" placeholder="1"></label>
+        <label>&nbsp;<button id="hash-btn" type="button">Vérifier</button></label>
+      </div>
+      <pre id="hash-out" class="mono"></pre>
+    </div>
+  </section>
+  <!-- TAXONOMIE (administrateur) -->
+  <section id="taxonomie" class="panel">
+    <div class="card">
+      <h2>Types de pièces</h2>
+      <p class="hint">
+        Ce sont les choix proposés à l'agent au dépôt. Chaque type porte un préfixe :
+        la référence devient <code>CA/2026/0001</code>. La numérotation repart à 1
+        chaque année, comme un registre. Désactiver un type ne supprime aucun document :
+        il cesse simplement d'être proposé.
+      </p>
+      <div id="types-liste"><p class="hint">Chargement…</p></div>
+    </div>
+
+    <div class="card">
+      <h2>Ajouter un type</h2>
+      <form id="type-form">
+        <div class="grid">
+          <label>Code interne <input name="code" required placeholder="convention"
+                 pattern="[a-z0-9_]{2,24}" autocomplete="off"></label>
+          <label>Libellé affiché <input name="libelle" required
+                 placeholder="Convention de partenariat"></label>
+          <label>Préfixe de référence <input name="prefixe" placeholder="CONV" maxlength="8"></label>
+        </div>
+        <button type="submit">Créer le type</button>
+        <p class="msg" id="type-msg" role="status"></p>
+      </form>
+    </div>
+  </section>
+
+  <!-- BOÎTE AUX LETTRES -->
+  <section id="courrier" class="panel">
+    <div class="card">
+      <h2>Boîte aux lettres entrante</h2>
+      <p class="hint">
+        Les pièces jointes reçues sur <code id="courrier-adresse">contrats@…</code>
+        entrent automatiquement dans le circuit. Le classement suit l'adresse :
+        <code>contrats@</code> → Contrats, <code>comptabilite@</code> → Pièces Comptables.
+      </p>
+      <div id="courrier-etat" class="etat-courrier"><span class="pastille"></span>
+        <span id="courrier-texte">État inconnu…</span></div>
+      <div class="actions">
+        <button id="courrier-refresh" type="button">Actualiser</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Importer un message (.eml)</h2>
+      <p class="hint">
+        Sans serveur IMAP, déposez ici un message exporté depuis votre logiciel de
+        courrier : les pièces jointes entrent avec les mêmes règles. Un même message
+        importé deux fois ne crée pas de doublon.
+      </p>
+      <form id="eml-form">
+        <label>Fichier <input type="file" name="eml" accept=".eml,message/rfc822" required></label>
+        <button type="submit">Importer</button>
+      </form>
+      <p class="msg" id="eml-msg" role="status"></p>
+    </div>
+
+    <!-- ANNONCES : sous l'import, parce que c'est le seul moment où l'agent
+         peut encore réclamer la pièce. -->
+    <div class="card" id="annonce-card" hidden>
+      <h2>Pièces annoncées, jamais arrivées</h2>
+      <p class="hint">Ce que le message annonce, comparé à ce qu'il porte.</p>
+      <p class="hint" id="annonce-resume">Chargement…</p>
+      <div id="annonce-liste"></div>
+      <p class="msg" id="annonce-msg" role="status"></p>
+    </div>
+
+    <div class="card" id="accuse-card" hidden>
+      <h2>Accusés de réception</h2>
+      <p class="hint">
+        L'accusé part dès qu'une pièce est enregistrée. Un répondeur, une liste
+        de diffusion, une adresse <code>no-reply@</code> n'en reçoivent jamais :
+        c'est ainsi qu'on évite les boucles qui finissent en liste noire.
+      </p>
+      <div id="accuse-etat" class="etat-courrier"><span class="pastille"></span>
+        <span id="accuse-texte">État inconnu…</span></div>
+      <div class="actions">
+        <label class="case">
+          <input type="checkbox" id="accuse-switch"> Envoyer les accusés
+        </label>
+        <button id="accuse-refresh" type="button">Actualiser</button>
+      </div>
+      <div id="accuse-comptes" class="hint"></div>
+      <div id="accuse-file" class="hint"></div>
+      <div class="actions">
+        <button id="accuse-reprendre" type="button" hidden>Reprendre la file maintenant</button>
+      </div>
+      <p class="msg" id="accuse-msg" role="status"></p>
+    </div>
+
+    <div class="card">
+      <h2>Derniers courriels reçus</h2>
+      <div id="courrier-liste"><p class="hint">Chargement…</p></div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span id="footer-boot">Démarrage…</span> · Aucune donnée ne quitte le serveur · Aucune télémétrie
+</footer>
+
+<script src="/static/auth.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>
