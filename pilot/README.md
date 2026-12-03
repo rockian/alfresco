@@ -56,6 +56,9 @@ Python 3.9+ et sa bibliothèque standard suffisent (SQLite FTS5 est compilé ave
 | **Taxonomie** : lire, créer, modifier, désactiver | `GET` `POST /api/types` · `POST /api/types/{code}` |
 | **Boîte aux lettres** : état, derniers reçus | `GET /api/courriels` |
 | Import d'un message `.eml` | `POST /api/courriels` |
+| **Greffier** : propositions pour une pièce (avec preuve et doublons) | `GET /api/records/{id}/propositions` |
+| Application des champs acceptés par l'agent | `POST /api/records/{id}/propositions` |
+| État du greffier et du connecteur distant | `GET /api/agent` |
 
 ## Propriétés vérifiées
 
@@ -63,9 +66,11 @@ Python 3.9+ et sa bibliothèque standard suffisent (SQLite FTS5 est compilé ave
 
 - démarrage à froid en **~65 ms**, **22,5 Mo** de mémoire résidente ;
 - recherche médiane **1,9 ms** sur 300 documents, p95 **3,0 ms** ;
-- interface complète **30,8 Ko**, écran de connexion compris (24,4 Ko avant) ;
+- interface complète **66,2 Ko brut / 20,6 Ko compressés**, connexion comprise — le serveur
+  compresse, c'est ce chiffre que vit un agent sur une liaison 3G ;
 - synchronisation à vide : **0,1 Ko** transféré ;
-- le noyau **n'ouvre aucune connexion sortante** (contrôle sur les imports du source) ;
+- le noyau **n'ouvre aucune connexion sortante** — et le module qui pourrait le faire
+  (`llm.py`) est inerte sans deux variables d'environnement, contrôlé nommément ;
 - **toute requête anonyme est refusée (401)**, tout dépassement de rôle refusé (403) ;
 - le paramètre `hab=` **est ignoré** : l'habilitation vient du compte, pas de l'URL ;
 - une modification ou une suppression dans le journal d'audit est **détectée**.
@@ -811,6 +816,101 @@ Chaque fiche porte la trace : « accusé envoyé · direction@ogooue.ga · 2 dé
 sans ouvrir un journal. Et il ne renvoie pas le message « pour être sûr » — ce qui créerait
 le doublon que l'idempotence évite.
 
+## Le greffier : l'agent qui remplit les champs à la place de l'agent
+
+Un bureau d'ordre reçoit un courrier, le lit, et retape dans la GED ce qu'il vient de lire :
+le numéro officiel, la date, le correspondant, le montant. Trois minutes par pièce, deux
+cents pièces par mois — une journée par mois passée à recopier ce qui est déjà écrit sur le
+document, avec les fautes de frappe qui rendent la recherche inopérante.
+
+Le greffier lit le texte que l'OCR a extrait et **propose**. Il ne décide jamais.
+
+### Ce qu'il propose, et ce qu'il ne propose pas
+
+| Champ | D'où il vient | Confiance type |
+|---|---|---|
+| Type de pièce | mots du document (« facture », « circulaire », « demande ») | 50–90 % |
+| Référence officielle | `n° 0432/2026/SGG`, `2026-118`, `89/ANINF/2026` | 85 % |
+| Date | « Libreville, le 4 novembre 2026 », `04/11/2026`, `2026-11-04` | 75–90 % |
+| Montant | le montant **désigné comme total**, pas la TVA ni la caution | 55–85 % |
+| Correspondant | en-tête de l'émetteur, ou expéditeur du courriel | 40–95 % |
+
+Ce qu'il ne propose pas est aussi important : **aucun champ n'est inventé**. Si le texte ne
+contient pas de montant, il n'y a pas de montant. Un champ vide se remplit plus vite qu'une
+erreur ne se corrige.
+
+Chaque proposition porte **la ligne du document qui la justifie**, montrée à côté de la
+valeur. C'est le point central : sans preuve affichée, « accepter » serait un pari, et un
+pari se perd un jour de fatigue. Le pourcentage dit la confiance dans la **règle**, pas une
+probabilité — 55 % sur le correspondant signifie « l'en-tête est probable, vérifiez ».
+
+### Le doublon qu'un SHA-256 laisse passer
+
+Le dépôt calcule déjà un SHA-256 par fichier : il attrape le fichier déposé deux fois. Il ne
+dit rien de deux **scans du même courrier**, faits par deux scanners différents — le même
+document, deux empreintes, deux fiches, deux circuits de validation. Le greffier compare donc
+le **texte** (sans accents, sans casse, sans espaces), et signale un « doublon probable » sans
+décider. L'empreinte est calculée une fois par pièce, au moment de l'extraction, et indexée :
+400 pièces se comparent en 0,2 ms.
+
+### L'acte d'acceptation
+
+`GET /api/records/{id}/propositions` calcule et sert les propositions.
+`POST /api/records/{id}/propositions` applique **ce que l'agent a coché** — rien d'autre.
+Trois garde-fous, dans cet ordre :
+
+1. **Le serveur recalcule.** Les propositions sont recalculées à partir du texte, pas reprises
+   du corps de la requête : un client ne peut pas imposer une valeur. On s'en est assuré au
+   banc en tentant d'envoyer `{"montant": 999999}` — c'est 12 500 000, calculé, qui est
+   appliqué.
+2. **Les champs protégés le restent.** `reference` (notre numérotation), `title`,
+   `classification`, `status` ne sont pas applicables : le greffier écrit des champs
+   descriptifs, il ne reclasse pas une pièce.
+3. **L'acte est tracé.** Chaque application écrit une entrée `assist` au journal, avec le nom
+   de l'agent qui a accepté et, pour chaque champ, *avant → après (règle)*. On peut répondre,
+   six mois plus tard, à « qui a saisi cette date, et sur quelle base ».
+
+### Le connecteur distant : coupé, et il faut le vouloir deux fois
+
+`llm.py` existe pour ce qu'une expression régulière ne sait pas faire : lire une lettre
+manuscrite transcrite, qualifier une demande formulée à la main, résumer. **Il est
+désactivé** et le restera sans un acte d'administration explicite.
+
+Activer ce connecteur envoie **le texte intégral des pièces** — données personnelles
+comprises — à un tiers. C'est une décision d'administration, pas un réglage de confort :
+
+* la loi gabonaise **025-2023** encadre les transferts de données hors du territoire ;
+* une pièce « confidentiel » qui sort du serveur y a été envoyée sans que l'agent qui l'a
+  déposée le sache ;
+* le tiers peut changer ses conditions, son modèle, son pays d'hébergement.
+
+Quatre règles, écrites dans le code plutôt que dans un manuel :
+
+1. **Rien ne sort sans deux actes.** Pas d'URL par défaut, pas de fournisseur implicite :
+   `KELI_LLM_URL` **et** `KELI_LLM_ACCORD=1`. L'une sans l'autre ne fait rien.
+2. **Les pièces confidentielles ne sortent jamais**, même avec l'accord. Le tri se fait dans
+   `peut_sortir()`, pas chez l'appelant : un appelant qui oublierait la règle ne peut pas la
+   contourner par erreur.
+3. **Afficher une fiche n'envoie rien.** Le modèle distant n'est consulté que si la requête
+   le demande (`?distant=1`). Sans cette condition, ouvrir un dossier aurait suffi à
+   transmettre son texte — à l'insu de l'agent qui le consultait.
+4. **Ce qui n'est pas cité est écarté.** Un champ factuel sans citation retrouvée dans le
+   texte est supprimé de la réponse, pas rétrogradé : une date inventée à 35 % de confiance
+   reste une date que quelqu'un cliquera un jour de fatigue. Au banc, le faux modèle qui
+   invente « 15 janvier 2027 » ne voit pas sa date arriver jusqu'à l'écran.
+
+Un modèle **local** (ollama, vLLM sur la même machine) ne fait sortir aucune donnée : il
+n'exige pas l'accord de transfert. Il reste coupé par défaut, parce qu'il faut l'installer —
+et il ne reçoit pas les pièces confidentielles pour autant.
+
+### Le banc le vérifie
+
+Le contrôle « aucune sortie réseau » ne regardait que `app.py`. Comme le noyau importe
+désormais `llm.py`, qui sait ouvrir une connexion, ce contrôle serait passé **faussement**.
+Il a été complété : `llm.py` est le seul module sortant, il est inerte sans réglage, et
+aucune des deux variables n'a de valeur par défaut. Cinq contrôles couvrent le connecteur
+(muet, accord requis, confidentiel retenu, local sans accord, local sans confidentiel).
+
 ## Choix de conception, assumés
 
 - **Un seul processus.** Pas de Tomcat, pas de Solr, pas d'ActiveMQ. C'est ce qui rend
@@ -835,6 +935,12 @@ Gestion de versions fine, coffre de signatures qualifiées, OCR de **documents m
 fédération avec des systèmes tiers. Côté courrier : signature DKIM (elle relève du relais),
 relève des messages déjà lus, rendu HTML. Voir la section 5.3 du document principal pour la
 liste complète et les raisons.
+
+Côté greffier, deux limites qu'il faut nommer : il **ne comprend pas** — il ne qualifie pas
+une demande, ne résume pas une lettre, ne devine pas une intention, et c'est justement ce
+qui le rend vérifiable ; et le **contrôle des pièces** (délais de réponse dépassés, pièces
+manquantes annoncées dans l'objet et jamais arrivées, priorisation des dossiers) n'est pas
+encore fait. L'extraction était le premier pas ; elle est livrée.
 
 ## Passer en production
 

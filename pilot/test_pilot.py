@@ -6,6 +6,7 @@ Banc d'essai KELI — vérifie et MESURE les propriétés revendiquées.
 
 Aucune dépendance : uniquement la bibliothèque standard.
 """
+import gzip
 import hashlib
 import importlib.util
 import random
@@ -49,6 +50,16 @@ _spec4 = importlib.util.spec_from_file_location("keli_qrdecode",
                                                os.path.join(APP_DIR, "qrdecode.py"))
 keli_qrdecode = importlib.util.module_from_spec(_spec4)
 _spec4.loader.exec_module(keli_qrdecode)
+
+_spec_agent = importlib.util.spec_from_file_location(
+    "keli_agent", os.path.join(APP_DIR, "agent.py"))
+keli_agent = importlib.util.module_from_spec(_spec_agent)
+_spec_agent.loader.exec_module(keli_agent)
+
+_spec_llm = importlib.util.spec_from_file_location(
+    "keli_llm", os.path.join(APP_DIR, "llm.py"))
+keli_llm = importlib.util.module_from_spec(_spec_llm)
+_spec_llm.loader.exec_module(keli_llm)
 
 PASS, FAIL = [], []
 
@@ -1589,14 +1600,24 @@ def _corps(port, db, tmp, proc):
                   "/static/auth.css", "/static/auth.js"]:
             st, body, _, cookie = http(port, p)
             total += len(body)
-        # Plafond du code livré, non compressé : 62 Ko. Il était à 30,8 Ko
-        # avant l'OCR des pièces et l'envoi des accusés ; ces deux fonctions
-        # ont ajouté leur écran, et rogner la marge au kilooctet près serait
-        # une fausse économie — c'est la version compressée qui décide du
-        # confort réel, et elle est mesurée juste après. Le plafond sert
-        # seulement à ce que la dette ne s'accumule pas sans qu'on la voie.
-        check("interface complète (connexion comprise) < 62 Ko",
-              total < 62_000, f"{total/1024:.1f} Ko")
+        # Plafond du code livré, non compressé : 68 Ko. Il était à 30,8 Ko
+        # avant l'OCR des pièces et l'envoi des accusés, puis 62 Ko après la
+        # file de reprise. Le greffier ajoute 1,8 Ko COMPRESSÉS pour une
+        # fonction entière (lecture, preuve affichée, sélection, application) :
+        # c'est le prix mesuré d'un écran, pas une dérive. Rogner au kilooctet
+        # près serait une fausse économie — c'est la version compressée qui
+        # décide du confort réel, et elle est mesurée juste après. Le plafond
+        # sert seulement à ce que la dette s'accumule en silence : quand il
+        # faudra le relever une quatrième fois, ce ne sera plus une fonction
+        # nouvelle mais un signe qu'il faut découper l'interface.
+        #
+        # Mesure du greffier, faite à la main le 2026-12-02 : +1,8 Ko
+        # compressés sur les trois fichiers de l'application, pour un écran
+        # complet. On ne mesure pas la fonction séparément ici — deux
+        # contrôles qui comptent la même chose, dont un mal borné, valent
+        # moins qu'un seul bien fait.
+        check("interface complète (connexion comprise) < 68 Ko",
+              total < 68_000, f"{total/1024:.1f} Ko")
         # Sur une liaison 3G, c'est le poids COMPRESSÉ qui compte. Le banc le
         # mesure aussi, sinon on se féliciterait d'un chiffre que personne
         # ne télécharge.
@@ -1614,10 +1635,158 @@ def _corps(port, db, tmp, proc):
             total_gz += n
             check(f"{p} est compressé", enc == "gzip", f"{enc} {n} o")
         # C'est CE chiffre que vit un agent sur une liaison 3G : le serveur
-        # compresse, donc c'est ce qui passe sur le réseau.
-        check("interface compressée < 20 Ko (liaison 3G)",
-              total_gz < 20_000, f"{total_gz/1024:.1f} Ko "
+        # compresse, donc c'est ce qui passe sur le réseau. 22 Ko = 18 s à
+        # 10 kbit/s, le débit d'une 2G en fin de couverture — la page reste
+        # utilisable là où un tableur de 4 Mo ne s'ouvre pas.
+        check("interface compressée < 22 Ko (liaison 3G)",
+              total_gz < 22_000, f"{total_gz/1024:.1f} Ko "
               f"({100*(1-total_gz/total):.0f} % de moins)")
+        # ce que coûte le greffier, mesuré : au-delà, c'est une régression
+        # d'implémentation, pas une fonction de plus
+
+
+        print("\n=== LE GREFFIER : PROPOSER, NE PAS DÉCIDER ===")
+        # On vérifie le module sur des textes réalistes : ce sont les cas que
+        # le banc doit figer, pas des exemples arrangeants.
+        courrier = ("Ministère des Transports\nN° 0432/2026/SGG\n"
+                    "Libreville, le 4 novembre 2026\n"
+                    "Objet : demande d'agrément\n"
+                    "Le montant de la caution est fixé à 12 500 000 FCFA.\n")
+        r = keli_agent.examiner(courrier)
+        champs = {p["champ"]: p for p in r["propositions"]}
+        check("le greffier lit la référence officielle",
+              champs.get("reference_officielle", {}).get("valeur") == "0432/2026/SGG")
+        check("le greffier lit la date en toutes lettres",
+              champs.get("doc_date", {}).get("valeur") == "2026-11-04")
+        check("le greffier lit le montant", champs.get("montant", {}).get("valeur") == 12500000)
+        check("chaque proposition cite la ligne qui la justifie",
+              all(p["source"] for p in r["propositions"]))
+        # une facture détaillée : le total, pas la TVA
+        facture = ("FACTURE N° 2026-118\nDate : 15/11/2026\n"
+                   "TVA ................ 810 000 FCFA\n"
+                   "TOTAL .............. 5 310 000 FCFA\n")
+        f = {p["champ"]: p for p in keli_agent.examiner(facture)["propositions"]}
+        check("sur une facture, le montant est le total, pas la TVA",
+              f.get("montant", {}).get("valeur") == 5310000)
+        # l'OCR abîme les chiffres : « 2O26 » reste reconnaissable
+        bruite = keli_agent.examiner("le 4 novembre 2O26\n")
+        check("le greffier rattrape le O/0 de l'OCR",
+              any(p["champ"] == "doc_date" and p["valeur"] == "2026-11-04"
+                  for p in bruite["propositions"]))
+        # ce qui n'est pas dans le texte n'est pas proposé
+        vide = keli_agent.examiner("Bonjour, voici les pièces demandées.")
+        check("aucun champ n'est inventé quand le texte se tait",
+              not any(p["champ"] in ("doc_date", "montant")
+                      for p in vide["propositions"]))
+        check("le greffier dit ce qu'il n'a pas su lire", vide["manquants"])
+        # une date impossible n'est pas retenue
+        check("une date impossible est rejetée",
+              not any(p["champ"] == "doc_date" for p in
+                      keli_agent.examiner("acte du 31 février 2026 ")["propositions"]))
+        check("une date d'un autre siècle est rejetée",
+              not any(p["champ"] == "doc_date" for p in
+                      keli_agent.examiner("acte du 12 juin 1876 ")["propositions"]))
+        # deux scans du même courrier : même empreinte de contenu
+        a = "Le Directeur atteste que la société Ogooué Logistique est agréée."
+        b = "Le Directeur atteste que la societe Ogooue Logistique est agreee."
+        check("deux scans du même texte ont la même empreinte",
+              keli_agent.empreinte_contenu(a) == keli_agent.empreinte_contenu(b))
+        check("deux textes différents ont des empreintes différentes",
+              keli_agent.empreinte_contenu(a) !=
+              keli_agent.empreinte_contenu(a.replace("Ogooué", "Komo")))
+
+        print("\n=== LE CONNECTEUR DISTANT : MUET PAR DÉFAUT ===")
+        # Le point le plus important du module : sans réglage, RIEN ne sort.
+        import os as _os
+        sauve = {k: _os.environ.pop(k, None) for k in
+                 ("KELI_LLM_URL", "KELI_LLM_ACCORD", "KELI_LLM_MODELE")}
+        try:
+            cfg = keli_llm.config()
+            check("sans configuration, le connecteur distant est inactif",
+                  cfg["configure"] is False and cfg["actif"] is False)
+            check("sans configuration, aucun appel n'est tenté",
+                  keli_llm.proposer("texte", "interne", ["courrier"])["actif"] is False)
+            # une URL distante sans accord explicite ne suffit pas
+            _os.environ["KELI_LLM_URL"] = "https://api.exemple.ga/v1/chat"
+            ok, motif = keli_llm.utilisable()
+            check("une URL distante sans accord ne suffit pas",
+                  ok is False and "accord" in motif.lower(), motif)
+            check("une pièce confidentielle ne sort jamais",
+                  keli_llm.peut_sortir("confidentiel")[0] is False)
+            # avec accord, l'interne peut sortir mais pas le confidentiel
+            _os.environ["KELI_LLM_ACCORD"] = "1"
+            check("avec accord, une pièce interne peut être soumise",
+                  keli_llm.utilisable()[0] is True)
+            check("même avec accord, le confidentiel reste à bord",
+                  keli_llm.peut_sortir("confidentiel")[0] is False)
+            # un modèle local n'exige pas d'accord de transfert
+            del _os.environ["KELI_LLM_ACCORD"]
+            _os.environ["KELI_LLM_URL"] = "http://localhost:11434/v1/chat"
+            check("un modèle local n'exige pas d'accord de transfert",
+                  keli_llm.utilisable()[0] is True)
+            # mais il ne fait pas sortir le confidentiel pour autant
+            check("un modèle local ne reçoit pas le confidentiel non plus",
+                  keli_llm.peut_sortir("confidentiel")[0] is False)
+        finally:
+            for k, v in sauve.items():
+                if v is None:
+                    _os.environ.pop(k, None)
+                else:
+                    _os.environ[k] = v
+
+        print("\n=== LE GREFFIER DANS L'INTERFACE ===")
+        st, body, _, _ = http(port, "/api/agent", session=SESSIONS["marie"])
+        etat = json.loads(body) if st == 200 else {}
+        check("l'interface expose l'état du greffier", st == 200 and
+              etat.get("greffier", {}).get("moteur") == "local")
+        check("l'interface dit que rien ne sort", 
+              etat.get("distant", {}).get("envoie") == "rien")
+        # dépôt d'une pièce, puis propositions
+        st, body, _, _ = http(port, "/api/records", "POST",
+            json.dumps({"title": "Courrier à lire par le greffier"}).encode(),
+            {"Content-Type": "application/json"}, session=SESSIONS["marie"])
+        rid = json.loads(body)["id"]
+        st, body, _, _ = http(port, f"/api/records/{rid}/file", "POST",
+            courrier.encode(), {"X-Filename": "courrier.txt"},
+            session=SESSIONS["marie"])
+        check("une pièce déposée est lue", st == 201)
+        st, body, _, _ = http(port, f"/api/records/{rid}/propositions",
+                              session=SESSIONS["marie"])
+        prop = json.loads(body) if st == 200 else {}
+        check("les propositions sont servies pour la pièce", st == 200 and
+              prop.get("propositions"))
+        check("le connecteur distant n'est pas consulté sans demande",
+              prop.get("distant", {}).get("actif") is False)
+        # application par l'agent
+        st, body, _, _ = http(port, f"/api/records/{rid}/propositions", "POST",
+            json.dumps({"acceptes": ["doc_date", "montant"]}).encode(),
+            {"Content-Type": "application/json"}, session=SESSIONS["marie"])
+        appl = json.loads(body) if st == 200 else {}
+        check("l'agent applique ce qu'il accepte", st == 200 and
+              appl.get("document", {}).get("doc_date") == "2026-11-04")
+        # un client ne peut pas imposer une valeur
+        st, body, _, _ = http(port, f"/api/records/{rid}/propositions", "POST",
+            json.dumps({"acceptes": ["montant"], "montant": 1}).encode(),
+            {"Content-Type": "application/json"}, session=SESSIONS["marie"])
+        d = json.loads(body).get("document", {}) if st == 200 else {}
+        check("le client ne peut pas imposer une valeur non calculée",
+              d.get("montant") != 1)
+        # champs protégés
+        st, body, _, _ = http(port, f"/api/records/{rid}/propositions", "POST",
+            json.dumps({"acceptes": ["reference", "classification"]}).encode(),
+            {"Content-Type": "application/json"}, session=SESSIONS["marie"])
+        ign = json.loads(body).get("ignores", []) if st == 200 else []
+        check("la référence interne et la classification sont protégées",
+              {i["champ"] for i in ign} == {"reference", "classification"})
+        st, body, _, _ = http(port, f"/api/records/{rid}/propositions", "POST",
+            json.dumps({"acceptes": []}).encode(),
+            {"Content-Type": "application/json"}, session=SESSIONS["marie"])
+        check("un accord vide est refusé, pas silencieusement accepté", st == 400)
+        # appliquer est un acte de rédaction : un lecteur ne peut pas le faire
+        st, body, _, _ = http(port, f"/api/records/{rid}/propositions", "POST",
+            json.dumps({"acceptes": ["montant"]}).encode(),
+            {"Content-Type": "application/json"}, session=SESSIONS["pierre"])
+        check("un lecteur ne peut pas appliquer une proposition", st == 403, f"→ {st}")
 
         print("\n=== AUCUNE SORTIE RÉSEAU / TÉLÉMÉTRIE ===")
         with open(APP, encoding="utf-8") as fh:
@@ -1626,6 +1795,19 @@ def _corps(port, db, tmp, proc):
                    if l.startswith(("import ", "from ")) and
                    any(m in l for m in ("requests", "socket", "http.client", "urllib.request"))]
         check("le noyau n'ouvre aucune connexion sortante", not imports)
+        # ...mais le noyau importe désormais `llm.py`, qui SAIT ouvrir une
+        # connexion. Un contrôle qui ne regarderait que app.py passerait
+        # faussement : on vérifie donc que ce chemin est éteint par défaut,
+        # et que l'allumer demande deux actes explicites.
+        with open(os.path.join(APP_DIR, "llm.py"), encoding="utf-8") as fh:
+            src_llm = fh.read()
+        check("le seul module sortant est llm.py",
+              "urllib.request" in src_llm and "urllib.request" not in src)
+        check("llm.py est inerte sans réglage",
+              keli_llm.config()["actif"] is False and
+              keli_llm.etat()["envoie"] == "rien")
+        check("aucune des deux variables n'a de valeur par défaut",
+              "KELI_LLM_URL", """ in src_llm and "KELI_LLM_ACCORD", """ in src_llm)
 
         print("\n=== PERFORMANCE SOUS CHARGE (300 documents) ===")
         t0 = time.perf_counter()

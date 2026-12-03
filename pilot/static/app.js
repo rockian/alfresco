@@ -158,7 +158,63 @@ const docCard = (d, extrait) => `
     ${extrait ? `<div class="extrait">${extrait}</div>` : ''}
     ${filAccuse(d.accuses)}
     ${actionLien(d)}
+    ${actionAgent(d)}
   </article>`;
+
+/* Le greffier : il propose, l'agent décide. Chaque ligne montre la preuve,
+   la confiance de la règle, et rien n'est écrit avant le clic. */
+const LIBELLE_CHAMP = {
+  doc_type: 'Type', reference_officielle: 'Réf. officielle',
+  doc_date: 'Date', montant: 'Montant', correspondent: 'Correspondant',
+  resume: 'Résumé',
+};
+
+const actionAgent = (d) => `
+  <div class="greffier" data-id="${d.id}">
+    <button class="btn-greffier" data-id="${d.id}">✍️ Lire la pièce</button>
+    <div class="greffier-sortie" hidden></div>
+  </div>`;
+
+const dessinerGreffier = (racine, r) => {
+  const props = r.propositions || [];
+  const loin = (r.distant && r.distant.propositions) || [];
+  if (!props.length && !loin.length) {
+    racine.innerHTML = `<p class="greffier-vide">Le greffier n'a rien su lire
+      dans cette pièce${r.motif ? ' — ' + esc(r.motif) : ''}. Les champs se
+      remplissent à la main.</p>`;
+    racine.hidden = false;
+    return;
+  }
+  const ligne = (p, source) => `
+    <label class="prop">
+      <input type="checkbox" data-champ="${esc(p.champ)}"
+             data-source="${source}" ${p.confiance >= 0.5 ? 'checked' : ''}>
+      <span class="prop-champ">${esc(LIBELLE_CHAMP[p.champ] || p.champ)}</span>
+      <span class="prop-valeur">${esc(p.valeur)}</span>
+      <span class="prop-conf ${p.confiance >= 0.75 ? 'sure' :
+        p.confiance >= 0.5 ? 'moyenne' : 'faible'}"
+        title="confiance dans la règle">${Math.round(p.confiance * 100)} %</span>
+      <span class="prop-source">« ${esc(p.source)} »</span>
+      <span class="prop-regle">${esc(p.regle)}</span>
+    </label>`;
+  let html = '<div class="props">' + props.map((p) => ligne(p, 'local')).join('') + '</div>';
+  if (loin.length) {
+    html += `<p class="greffier-distant">Modèle distant
+      (${esc(r.distant.modele || 'non nommé')}) — vérifiez la citation.</p>
+      <div class="props distantes">${loin.map((p) => ligne(p, 'distant')).join('')}</div>`;
+  }
+  html += `<div class="greffier-pied">
+    <button class="btn-appliquer">Appliquer la sélection</button>
+    <span class="greffier-bilan"></span></div>`;
+  if (r.doublons && r.doublons.length) {
+    html += `<div class="doublons"><strong>Doublon probable :</strong> ` +
+      r.doublons.map((x) =>
+        `n° ${x.id} — ${esc(x.title)} (${esc(x.reference || 'sans référence')})`
+      ).join(', ') + '</div>';
+  }
+  racine.innerHTML = html;
+  racine.hidden = false;
+};
 
 /* ── Lien permanent pour l'ERP ───────────────────────────────
    Deux formes, décidées par le serveur :
@@ -243,6 +299,67 @@ document.addEventListener('click', async (ev) => {
     });
   } catch (err) {
     sortie.innerHTML = '<em>' + esc(err.message || 'lien impossible') + '</em>';
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+/* Le greffier : lire, montrer, laisser choisir, appliquer. */
+document.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('.btn-greffier');
+  if (!btn) return;
+  const boite = btn.closest('.greffier');
+  const sortie = boite.querySelector('.greffier-sortie');
+  btn.disabled = true;
+  sortie.hidden = false;
+  sortie.innerHTML = '<em>Lecture de la pièce…</em>';
+  try {
+    const r = await api(`/api/records/${btn.dataset.id}/propositions`);
+    dessinerGreffier(sortie, r);
+  } catch (err) {
+    sortie.innerHTML = '<em>' + esc(err.message || 'lecture impossible') + '</em>';
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('.btn-appliquer');
+  if (!btn) return;
+  const boite = btn.closest('.greffier-sortie');
+  const bilan = btn.parentElement.querySelector('.greffier-bilan');
+  const cases = [...boite.querySelectorAll('.prop input:checked')];
+  if (!cases.length) {
+    bilan.textContent = 'Cochez au moins un champ.';
+    return;
+  }
+  btn.disabled = true;
+  bilan.textContent = 'Application…';
+  try {
+    const r = await api(`/api/records/${btn.dataset.id}/propositions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        acceptes: cases.map((c) => c.dataset.champ),
+        source: cases.some((c) => c.dataset.source === 'distant') ? 'distant' : 'local',
+      }),
+    });
+    const n = (r.appliques || []).length;
+    bilan.innerHTML = n
+      ? `✔ ${n} champ${n > 1 ? 's' : ''} appliqué${n > 1 ? 's' : ''} — ` +
+        (r.appliques || []).map((c) =>
+          `<b>${esc(LIBELLE_CHAMP[c.champ] || c.champ)}</b> : ${esc(c.apres)}`
+        ).join(', ')
+      : 'Rien à changé : les champs étaient déjà en place.';
+    cases.forEach((c) => { c.checked = false; });
+    // la fiche affichée est périmée : on la recharge sans déplacer l'agent
+    if (n && typeof loadDashboard === 'function') {
+      const y = window.scrollY;
+      await loadDashboard();
+      window.scrollTo(0, y);
+    }
+  } catch (err) {
+    bilan.textContent = err.message || 'application impossible';
   } finally {
     btn.disabled = false;
   }

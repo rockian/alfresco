@@ -41,6 +41,10 @@ ROUTES = [
     ("GET", "/api/ocr"), ("POST", "/api/ocr/passer"),
     ("GET", "/api/accuses"), ("POST", "/api/accuses/reglage"),
     ("POST", "/api/accuses/relais"),
+    # le greffier : lire une pièce et appliquer une proposition sont deux
+    # actes distincts, et tous deux doivent exiger une identité
+    ("GET", "/api/agent"), ("GET", "/api/records/1/propositions"),
+    ("POST", "/api/records/1/propositions"),
     ("DELETE", "/api/records/1"),
     ("PROPFIND", "/dav/"), ("PUT", "/dav/Courrier%20Arriv%C3%A9e/x.txt"),
     ("MKCOL", "/dav/Courrier%20Arriv%C3%A9e/nouveau"),

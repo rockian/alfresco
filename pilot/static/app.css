@@ -170,3 +170,37 @@ footer{text-align:center;color:var(--muted);font-size:11.5px;padding:18px 12px 2
   .chaine .etape i{width:11px;height:11px;font-size:8px}
   .chaine .fleche{display:none}
 }
+
+/* Le greffier : la preuve à côté de la valeur. Le pourcentage dit la
+   confiance dans la règle, pas une probabilité. */
+.greffier{margin-top:8px;border-top:1px solid #23372d;padding-top:7px}
+.btn-greffier{background:var(--panel);border:1px solid var(--line);
+  color:#cfe3d6;border-radius:6px;padding:4px 9px;font:inherit;
+  font-size:11.5px;cursor:pointer}
+.btn-greffier:hover{border-color:var(--acc);color:#fff}
+.greffier-sortie{margin-top:7px}
+.greffier-vide{margin:0;color:var(--muted);font-size:11.5px;line-height:1.5}
+.props{display:flex;flex-direction:column;gap:4px}
+.prop{display:flex;flex-wrap:wrap;gap:4px 8px;align-items:baseline;
+  padding:4px 6px;border-radius:5px;background:#16221c;
+  border:1px solid transparent;font-size:11.5px}
+.prop:hover{border-color:var(--line)}
+.prop input{margin:0;accent-color:var(--acc)}
+.prop-champ{color:var(--muted);min-width:96px}
+.prop-valeur{color:#e7f2ea;font-weight:600;overflow-wrap:anywhere}
+.prop-conf{font-size:10px;font-variant-numeric:tabular-nums;margin-left:auto}
+.prop-conf.sure{color:#5fbf82}.prop-conf.moyenne{color:var(--acc2)}
+.prop-conf.faible{color:var(--dang)}
+.prop-source{flex:1 1 100%;color:#8fa89a;font-style:italic;
+  overflow-wrap:anywhere}
+.prop-regle{flex:1 1 100%;color:#5d7367;font-size:10px;margin-top:-2px}
+.greffier-distant{margin:9px 0 4px;color:var(--acc2);font-size:11px}
+.props.distantes .prop{background:#1d1c14;border-color:#3b3520}
+.greffier-pied{margin-top:8px;display:flex;gap:9px;align-items:center;
+  flex-wrap:wrap}
+.btn-appliquer{background:var(--acc);border:0;color:#08150e;border-radius:6px;
+  padding:5px 11px;font:inherit;font-size:11.5px;font-weight:600;cursor:pointer}
+.btn-appliquer:disabled{opacity:.6;cursor:default}
+.greffier-bilan{color:var(--muted);font-size:11px}
+.doublons{margin-top:8px;padding:6px 8px;border-radius:5px;background:#2a2118;
+  border:1px solid #5a4526;color:#e0c78a;font-size:11px;line-height:1.5}

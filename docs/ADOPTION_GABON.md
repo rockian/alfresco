@@ -249,7 +249,7 @@ personnalisation promise, c'est la zone 3.
 
 ### 5.2 Ce que le prototype démontre (mesuré, pas promis)
 
-Résultats de `python3 pilot/test_pilot.py` — **246 vérifications, 246 réussies** — et de
+Résultats de `python3 pilot/test_pilot.py` — **278 vérifications, 278 réussies** — et de
 `python3 pilot/test_imap.py` — **21 vérifications** :
 
 | Propriété | Mesure |
@@ -261,8 +261,8 @@ Résultats de `python3 pilot/test_pilot.py` — **246 vérifications, 246 réuss
 | Recherche plein texte, p95 | **3,7 ms** |
 | Lecture de la couche texte d'un PDF de 40 pages | **17 ms** (83 589 caractères) |
 | Envoi d'un accusé de réception (relais local) | **25 ms** (médiane sur 5) |
-| Poids de l'interface **compressé** (liaison 3G) | **18,2 Ko** (68 % de moins que le brut) |
-| Interface complète (HTML + CSS + JS + connexion) | **30,8 Ko** |
+| Poids de l'interface **compressé** (liaison 3G) | **20,6 Ko** (69 % de moins que le brut) |
+| Interface complète (HTML + CSS + JS + connexion) | **66,2 Ko** (20,6 Ko compressés) |
 | Synchronisation initiale (5 documents) | 2,8 Ko |
 | Synchronisation suivante (rien de neuf) | **0,1 Ko** |
 | Vérification d'un mot de passe (scrypt) | **~35 ms** |
@@ -281,6 +281,13 @@ Fonctions couvertes par le prototype :
 - **taxonomie réglée par l'administration**, en français : *Courrier Arrivée*, *Courrier
   Départ*, *Pièces Comptables*, *Marchés & Contrats*, *Ressources Humaines*, avec création,
   renommage et désactivation des types sans toucher au code ;
+- **greffier** : plutôt que de retaper le numéro, la date, le correspondant et le montant
+  lus sur la pièce, l'agent les reçoit **proposés avec la ligne qui les justifie** et les
+  accepte d'un clic. Aucun champ n'est inventé : un texte muet produit des champs vides,
+  pas des valeurs plausibles. Le doublon que deux scans produisent — même courrier, deux
+  empreintes de fichier — est signalé par comparaison de texte. Tout local, déterministe,
+  sans appel sortant ; le connecteur vers un modèle distant existe, il est **coupé** et
+  refuse de transmettre une pièce confidentielle ;
 - **file de reprise** des accusés : un relais tombé ne perd pas l'accusé. Reprise à délais
   croissants (5 min, 1 h, 6 h, 24 h), puis abandon consigné. Le réglage du relais débloque
   la file immédiatement — le cas de la mise en service, où rien n'est encore configuré ;
@@ -342,13 +349,20 @@ La crédibilité d'un cahier des charges tient à ce qu'il exclut :
 - pas de **signature DKIM** : elle relève du relais, et sans les enregistrements SPF/DKIM
   du domaine, les accusés finissent en indésirables ;
 - pas de **relève des messages déjà lus** : un courriel ouvert dans le logiciel de
-  messagerie avant la relève sort du périmètre. La règle d'organisation doit le dire.
+  messagerie avant la relève sort du périmètre. La règle d'organisation doit le dire ;
+- pas de **modèle de langage** : le greffier lit par des règles, pas par compréhension. Il
+  ne résume pas une lettre, ne qualifie pas une demande. C'est une limite assumée — et c'est
+  elle qui rend chaque proposition vérifiable. Un connecteur distant existe pour combler
+  l'écart, mais l'activer envoie le texte des pièces à un tiers : il est coupé, et le rester
+  est un choix par défaut, pas un oubli ;
+- pas de **contrôle des pièces** (délai de réponse dépassé, pièce annoncée mais jamais
+  arrivée, priorisation des dossiers) : c'est le second étage, après l'extraction.
 
 ### 5.4 Architecture cible
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
-│  Poste agent (téléphone ou PC) — interface 16 Ko, hors ligne      │
+│  Poste agent (téléphone ou PC) — 20,6 Ko gzip, hors ligne         │
 │  Service worker, file d'attente locale, synchronisation delta     │
 └───────────────┬──────────────────────────────────────────────────┘
                 │ HTTPS léger, réponses comprimées, curseur
@@ -380,7 +394,7 @@ d'exploitation récurrent, donc la principale cause d'abandon.
 | Étape | Durée | Livrable | Critère de réussite mesurable |
 |---|---|---|---|
 | 0 — Cadrage | 2 semaines | 3 processus réels, 20 utilisateurs pilotes | liste signée des processus, pas des fonctionnalités |
-| 1 — Pilote (ce dépôt) | 4 semaines | service déployé, 500 documents réels | 10 agents atteignent le document en < 3 s sur leur téléphone |
+| 1 — Pilote (ce dépôt) | 4 semaines | service déployé, 500 documents réels, greffier actif | 10 agents atteignent le document en < 3 s sur leur téléphone ; les champs d'un courrier se remplissent sans recopie manuelle dans 8 cas sur 10 |
 | 2 — Durcissement | 6 semaines | annuaire LDAP/SSO (l'authentification locale est livrée), chiffrement au repos, sauvegarde testée | restauration complète chronométrée et rejouée |
 | 3 — Généralisation | 8 semaines | 3 directions, formation de 2 développeurs locaux | un développeur local fusionne une évolution seul |
 | 4 — Transfert | continu | dépôt git national, documentation en français | plus aucune dépendance à l'équipe initiale |

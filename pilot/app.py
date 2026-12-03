@@ -43,7 +43,9 @@ import parapheur
 import smtp_out
 import webdav
 import qrdecode
+import agent
 import auth
+import llm
 import mailbox
 import liens
 
@@ -343,6 +345,27 @@ def init_db(db_path: str) -> None:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_records_ocr ON records(ocr_etat)")
             conn.commit()
             print("[keli] migration : suivi du texte extrait ajouté")
+        # migration : champs lus par le greffier (référence officielle, montant)
+        rcols = {r["name"] for r in conn.execute("PRAGMA table_info(records)")}
+        if "empreinte_texte" not in rcols:
+            # l'empreinte du texte sert à repérer le doublon qu'un SHA-256
+            # laisse passer (deux scans du même courrier). La calculer à
+            # chaque consultation coûtait 400 lectures de texte : on la
+            # range une fois, au moment où le texte est extrait.
+            conn.execute("ALTER TABLE records ADD COLUMN empreinte_texte TEXT")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_records_empreinte "
+                         "ON records(empreinte_texte)")
+            conn.commit()
+            print("[keli] migration : empreinte de texte ajoutée")
+        if "reference_officielle" not in rcols:
+            # deux références distinctes : la nôtre (`reference`, numérotation
+            # du bureau d'ordre) et celle de la pièce. Les fusionner ferait
+            # perdre l'une des deux, et c'est celle de la pièce qu'on cite
+            # dans une réponse à l'administration.
+            conn.execute("ALTER TABLE records ADD COLUMN reference_officielle TEXT")
+            conn.execute("ALTER TABLE records ADD COLUMN montant REAL")
+            conn.commit()
+            print("[keli] migration : référence officielle et montant ajoutés")
         # migration : liens protégés par un code et journal des consultations
         lcols = {r["name"] for r in conn.execute("PRAGMA table_info(liens)")}
         if "protection" not in lcols:
@@ -402,8 +425,9 @@ def create_record(conn: sqlite3.Connection, payload: dict) -> dict:
     cur = conn.execute(
         """INSERT INTO records(reference, title, doc_type, direction, correspondent,
                                doc_date, classification, status, owner, tags, body,
-                               filename, sha256, size_bytes, updated_at, version)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)""",
+                               filename, sha256, size_bytes, updated_at, version,
+                               reference_officielle, montant)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)""",
         (
             payload.get("reference"),
             title,
@@ -417,6 +441,7 @@ def create_record(conn: sqlite3.Connection, payload: dict) -> dict:
             payload.get("tags"),
             payload.get("body"),
             None, None, 0, ts,
+            payload.get("reference_officielle"), payload.get("montant"),
         ),
     )
     rid = cur.lastrowid
@@ -452,14 +477,93 @@ def attach_file(conn: sqlite3.Connection, record_id: int, raw: bytes,
             """UPDATE records SET filename=?, sha256=?, size_bytes=?,
                       body=COALESCE(NULLIF(?, ''), body),
                       ocr_etat=?, ocr_le=?, ocr_voie=?,
-                      ocr_essais=0, updated_at=?, version=version+1 WHERE id=?""",
+                      ocr_essais=0, updated_at=?, version=version+1,
+                      empreinte_texte=COALESCE(NULLIF(?, ''),
+                                               empreinte_texte) WHERE id=?""",
             (filename, digest, len(raw), body,
-             etat_texte, maintenant, voie, maintenant, record_id),
+             etat_texte, maintenant, voie, maintenant,
+             agent.empreinte_contenu(body) if body else "", record_id),
         )
         audit(conn, record_id, "depot_fichier", actor,
               f"{filename} ({len(raw)} o) sha256={digest[:16]}…")
         conn.commit()
     return get_record(conn, record_id)
+
+
+def texte_de_piece(conn: sqlite3.Connection, record_id: int) -> str:
+    """Le texte lu par l'OCR, tel que l'agent le verra.
+
+    `body` porte déjà le texte extrait du fichier (voie native ou OCR). On ne
+    relit pas le binaire : ce serait refaire le travail à chaque affichage.
+    """
+    row = conn.execute("SELECT body, ocr_etat FROM records WHERE id=?",
+                       (record_id,)).fetchone()
+    if not row or (row["ocr_etat"] or "") in ("a_traiter",):
+        return ""
+    return (row["body"] or "").strip()
+
+
+def nom_expediteur_de(conn: sqlite3.Connection, record_id: int) -> str:
+    """Le nom porté par le courriel d'arrivée, s'il y en a un.
+
+    Un courrier reçu par messagerie connaît son expéditeur avec certitude :
+    c'est une meilleure source que l'en-tête imprimé, qui sera souvent une
+    armoirie ou un ministère.
+    """
+    # le nom affiché est porté par la fiche (`correspondent`), posé par
+    # l'ingestion du courriel ; l'adresse est dans la table des courriels.
+    # On ne prend le nom que s'il vient d'un courriel : une saisie manuelle
+    # n'est pas une preuve.
+    row = conn.execute(
+        """SELECT r.correspondent FROM courriel_documents d
+             JOIN records r ON r.id = d.record_id
+            WHERE d.record_id=? AND COALESCE(r.correspondent,'')<>''
+            LIMIT 1""", (record_id,)).fetchone()
+    return (row["correspondent"] if row else "") or ""
+
+
+def doublons_probables(conn: sqlite3.Connection, record_id: int,
+                       texte: str) -> list[dict]:
+    """Des pièces qui ressemblent à celle-ci, sans être le même fichier.
+
+    Le SHA-256 attrape le fichier déposé deux fois. Il ne dit rien de deux
+    scans du même courrier, faits par deux scanners différents : le même
+    document, deux empreintes. On compare donc le texte, et on ne signale
+    qu'un soupçon — c'est l'agent qui tranche.
+    """
+    if not texte:
+        return []
+    lot = conn.execute("SELECT empreinte_texte FROM records WHERE id=?",
+                       (record_id,)).fetchone()
+    empreinte = (lot["empreinte_texte"] if lot else "") or \
+        agent.empreinte_contenu(texte)
+    # l'index sur `empreinte_texte` fait le tri : on ne recalcule rien. Les
+    # pièces antérieures à la colonne ont une empreinte vide — on les
+    # recalcule à la première consultation, puis on les range.
+    trouves = []
+    for r in conn.execute(
+            """SELECT id, reference, title, doc_date, correspondent, empreinte_texte
+                 FROM records
+                WHERE id<>? AND deleted=0
+                  AND (empreinte_texte=? OR
+                       (empreinte_texte IS NULL AND COALESCE(body,'')<>''))
+                LIMIT 200""", (record_id, empreinte)):
+        if r["empreinte_texte"] is None:
+            # rattrapage : une seule fois par pièce
+            texte_r = conn.execute("SELECT body FROM records WHERE id=?",
+                                   (r["id"],)).fetchone()
+            calc = agent.empreinte_contenu((texte_r["body"] if texte_r else "") or "")
+            conn.execute("UPDATE records SET empreinte_texte=? WHERE id=?",
+                         (calc, r["id"]))
+            if calc != empreinte:
+                continue
+        trouves.append({"id": r["id"], "reference": r["reference"],
+                        "title": r["title"], "doc_date": r["doc_date"],
+                        "correspondent": r["correspondent"],
+                        "motif": "même texte lu, fichier différent"})
+    if trouves:
+        conn.commit()
+    return trouves
 
 
 def get_record(conn: sqlite3.Connection, record_id: int) -> dict:
@@ -1729,6 +1833,52 @@ class Handler(BaseHTTPRequestHandler):
                         d["chaine"] = etape_chaine(d, d.get("visas") or 0)
                         sortie.append(d)
                     return self._json(200, {"documents": sortie})
+            if path == "/api/agent":
+                if self._require("lire") is None:
+                    return
+                # l'état du greffier et du connecteur distant : l'administration
+                # doit pouvoir vérifier d'un coup d'œil que rien ne sort
+                return self._json(200, {"greffier": agent.etat(),
+                                        "distant": llm.etat()})
+            m = re.fullmatch(r"/api/records/(\d+)/propositions", path)
+            if m:
+                with connect(self.db_path) as conn:
+                    rid = int(m.group(1))
+                    rec = get_record(conn, rid)     # 404 si absent
+                    if rec is None:
+                        return self._err(404, "document introuvable")
+                    # le texte de la pièce ne sort pas de son habilitation :
+                    # c'est la même règle que pour la fiche elle-même
+                    if self._require("lire", rec) is None:
+                        return
+                    texte = texte_de_piece(conn, rid)
+                    types = [r["code"] for r in conn.execute(
+                        "SELECT code FROM types_document WHERE actif=1")]
+                    nom_exp = nom_expediteur_de(conn, rid)
+                    resultat = agent.examiner(texte, nom_exp, types) if texte else \
+                        {"propositions": [], "empreinte": "", "caracteres": 0,
+                         "manquants": list(agent.CHAMPS_GERES),
+                         "motif": "aucun texte : la pièce n'a pas encore été lue par l'OCR"}
+                    # Le connecteur distant ne complète le local que s'il est
+                    # réglé ; il ne le remplace pas, il propose en plus. Et il
+                    # ne s'appelle QUE si on le demande : afficher une fiche
+                    # n'est pas un acte d'envoi. Sans cette condition, ouvrir
+                    # un dossier suffirait à transmettre son texte à un tiers,
+                    # à l'insu de l'agent qui le consulte.
+                    distant = llm.etat()
+                    demande = (qs.get("distant") or [""])[0] == "1"
+                    if distant["utilisable"] and texte and demande:
+                        loin = llm.proposer(texte, rec.get("classification", "interne"),
+                                            types)
+                        resultat["distant"] = {"actif": loin.get("actif", False),
+                                               "motif": loin.get("motif", ""),
+                                               "propositions": loin.get("propositions", [])}
+                    else:
+                        resultat["distant"] = {"actif": False,
+                                               "motif": distant["motif"],
+                                               "propositions": []}
+                    resultat["doublons"] = doublons_probables(conn, rid, texte)
+                    return self._json(200, resultat)
             m = re.fullmatch(r"/api/records/(\d+)/visas", path)
             if m:
                 with connect(self.db_path) as conn:
@@ -2101,6 +2251,75 @@ class Handler(BaseHTTPRequestHandler):
                         "vous ne pouvez pas créer un document au-delà de votre habilitation"})
                 with connect(self.db_path) as conn:
                     return self._json(201, create_record(conn, payload))
+            m = re.fullmatch(r"/api/records/(\d+)/propositions", path)
+            if m:
+                # Accepter une proposition est un acte de l'agent, pas de la
+                # machine : un compte habilité le fait, et son nom est porté
+                # au journal. Le greffier n'écrit jamais tout seul.
+                user = self._require("deposer")
+                if user is None:
+                    return
+                rid = int(m.group(1))
+                payload = self._json_body()
+                acceptes = payload.get("acceptes")
+                if not isinstance(acceptes, list) or not acceptes:
+                    return self._err(400, "aucun champ accepté : "
+                                          "envoyez {acceptes:[...]}")
+                with connect(self.db_path) as conn:
+                    rec = get_record(conn, rid)      # 404 si absent
+                    if self._require("lire", rec) is None:
+                        return
+                    conn.execute("BEGIN IMMEDIATE")
+                    texte = texte_de_piece(conn, rid)
+                    types = [r["code"] for r in conn.execute(
+                        "SELECT code FROM types_document WHERE actif=1")]
+                    # on ne fait pas confiance à ce que le client renvoie : les
+                    # propositions sont recalculées ici, à partir du texte de la
+                    # pièce, et seuls les champs présents dans CE calcul sont
+                    # applicables. Un client ne peut pas inventer une valeur.
+                    calcul = agent.examiner(texte, nom_expediteur_de(conn, rid), types)
+                    connues = {p["champ"]: p for p in calcul["propositions"]}
+                    if "distant" in payload and payload.get("source") == "distant":
+                        for p in llm.proposer(
+                                texte, rec["classification"], types).get("propositions", []):
+                            connues.setdefault(p["champ"], p)
+                    changes, ignores = [], []
+                    for champ in acceptes:
+                        prop = connues.get(champ)
+                        if champ not in agent.CHAMPS_APPLICABLES:
+                            ignores.append({"champ": champ, "motif": "champ non modifiable"})
+                            continue
+                        if prop is None:
+                            ignores.append({"champ": champ, "motif":
+                                            "aucune proposition vérifiable pour ce champ"})
+                            continue
+                        valeur = prop["valeur"]
+                        if champ == "doc_type" and valeur not in types:
+                            ignores.append({"champ": champ, "motif":
+                                            f"type « {valeur} » absent de la taxonomie"})
+                            continue
+                        ancienne = rec.get(champ)
+                        if ancienne == valeur:
+                            ignores.append({"champ": champ, "motif": "déjà en place"})
+                            continue
+                        conn.execute(f"UPDATE records SET {champ}=?, updated_at=?, "
+                                     f"version=version+1 WHERE id=?",
+                                     (valeur, now_iso(), rid))
+                        changes.append({"champ": champ, "avant": ancienne,
+                                        "apres": valeur, "source": prop["source"],
+                                        "regle": prop["regle"]})
+                    if changes:
+                        # la trace du geste, avec la preuve : qui a accepté,
+                        # ce que la machine proposait, et sur quelle ligne
+                        audit(conn, rid, "assist", user["username"],
+                              "; ".join(f"{c['champ']}: {c['avant'] or '—'} → "
+                                        f"{c['apres']} ({c['regle']})"
+                                        for c in changes))
+                        conn.execute("UPDATE records SET updated_at=? WHERE id=?",
+                                     (now_iso(), rid))
+                    conn.commit()
+                    return self._json(200, {"appliques": changes, "ignores": ignores,
+                                            "document": get_record(conn, rid)})
             m = re.fullmatch(r"/api/records/(\d+)/file", path)
             if m:
                 user = self._require("deposer")
