@@ -226,8 +226,74 @@ def _corps(port, db, tmp, proc):
                             data=json.dumps({"username": "marie",
                                              "password": "Keli2026!"}).encode(),
                             headers={"Content-Type": "application/json"}, session="")
-    check("le cookie de session est HttpOnly et SameSite=Strict",
+    check("le cookie de session est HttpOnly et SameSite=Strict (en clair)",
           "httponly" in cookie.lower() and "samesite=strict" in cookie.lower(), cookie[:64])
+
+    # ── La boucle de connexion : le cas qui a été signalé en vrai ──────
+    # Le serveur répondait 200, écrivait la session, puis la requête
+    # suivante arrivait anonyme. Cause : `SameSite=Strict` n'est JAMAIS
+    # transmis quand la page s'affiche dans un cadre d'une autre origine —
+    # exactement la situation d'un aperçu intégré. Un cookie `Lax` ne
+    # corrigerait rien ; seul `None; Secure` est transmis dans un cadre.
+    st, _, _, cookie = http(port, "/api/auth/login", method="POST",
+                            data=json.dumps({"username": "marie",
+                                             "password": "Keli2026!"}).encode(),
+                            headers={"Content-Type": "application/json"},
+                            session="",
+                            extra_headers={"X-Forwarded-Proto": "https"})
+    bas = cookie.lower()
+    check("derrière un proxy TLS, le cookie passe en SameSite=None",
+          "samesite=none" in bas, cookie[:72])
+    check("SameSite=None est accompagné de Secure (sinon le navigateur le jette)",
+          "secure" in bas, cookie[:72])
+    check("le cookie reste HttpOnly malgré SameSite=None",
+          "httponly" in bas, cookie[:72])
+
+    # Un jeton `None; Secure` doit rester utilisable : on le rejoue tel quel.
+    jeton = ""
+    for part in cookie.split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == "keli_session" and v:
+            jeton = v
+    st, body, _, _ = http(port, "/api/auth/moi", session=jeton)
+    check("la session ouverte sous SameSite=None est bien reconnue", st == 200, f"HTTP {st}")
+
+    # Sans TLS annoncé, on ne doit PAS poser un cookie `Secure` : il ne
+    # reviendrait jamais, et l'agent tournerait en boucle sans comprendre.
+    st, _, _, cookie2 = http(port, "/api/auth/login", method="POST",
+                             data=json.dumps({"username": "marie",
+                                              "password": "Keli2026!"}).encode(),
+                             headers={"Content-Type": "application/json"},
+                             session="")
+    check("en clair, le cookie reste Strict (pas de Secure inutile)",
+          "secure" not in cookie2.lower() and "samesite=strict" in cookie2.lower(),
+          cookie2[:72])
+
+    # ── Le garde-fou anti-CSRF qui rend `None` acceptable ─────────────
+    st, _, _, _ = http(port, "/api/records", method="POST",
+                       data=json.dumps({"title": "posté par un autre site"}).encode(),
+                       headers={"Content-Type": "application/json",
+                                "Origin": "https://attaquant.example"},
+                       extra_headers={"Host": "keli.local"})
+    check("un POST venu d'un autre site est refusé (403)", st == 403, f"HTTP {st}")
+
+    st, _, _, _ = http(port, "/api/records", method="POST",
+                       data=json.dumps({"title": "déposé normalement", "body": "x"}).encode(),
+                       headers={"Content-Type": "application/json",
+                                "Origin": "http://127.0.0.1:%d" % port})
+    check("un POST du même site passe (l'origine est vérifiée, pas supposée)",
+          st == 201, f"HTTP {st}")
+
+    # Derrière un proxy qui réécrit `Host`, l'`Origin` du navigateur désigne
+    # le nom public : le refuser casserait un déploiement légitime.
+    st, _, _, _ = http(port, "/api/records", method="POST",
+                       data=json.dumps({"title": "via proxy", "body": "x"}).encode(),
+                       headers={"Content-Type": "application/json",
+                                "Origin": "https://keli.example.org"},
+                       extra_headers={"Host": "10.0.0.5:8080",
+                                      "X-Forwarded-Host": "keli.example.org"})
+    check("un POST derrière un proxy (X-Forwarded-Host) est accepté",
+          st == 201, f"HTTP {st}")
 
     print("\n=== DROITS PAR ÉCHELON (refus serveur) ===")
     st, _, _, cookie = http(port, "/api/records", method="POST",

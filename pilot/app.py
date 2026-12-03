@@ -56,6 +56,77 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(APP_DIR, "static")
 DEFAULT_DB = os.path.join(APP_DIR, "data", "keli.db")
 
+
+# ── Politique des cookies de session ─────────────────────────
+#
+# Le serveur peut accepter une connexion (200) et perdre la session à la
+# requête suivante : c'est arrivé, et le journal l'a montré sans ambiguïté.
+#
+#   POST /api/auth/login  200   (audit : « connexion admin », IP 10.12.0.56)
+#   GET  /api/auth/moi    401   (aucune identité)
+#
+# Avec `SameSite=Strict`, un cookie n'est **jamais** transmis quand la page
+# s'affiche dans un cadre d'une autre origine — cas d'un aperçu intégré, d'un
+# kiosque embarqué, ou d'une GED tierce qui afficherait KELI dans une de ses
+# fenêtres. La connexion réussit, la page rechargée ne reconnaît plus l'agent,
+# et l'écran de connexion revient : l'agent voit une boucle, le serveur a
+# répondu 200. `Lax` ne corrige rien ici : seul `SameSite=None` est transmis
+# dans un cadre.
+#
+# `None` oblige à `Secure`, donc à HTTPS. Servir KELI en clair sur un réseau
+# ne le permet pas, et ce n'est pas souhaitable : dans ce cas on garde
+# `Strict`, et un déploiement embarqué se règle explicitement
+# (`KELI_COOKIE_SAMESITE=none`, avec TLS devant). Le défaut suit donc le
+# transport : TLS présent → `None; Secure` (le cadre marche), sinon →
+# `Strict` (le jeton ne fuit pas).
+#
+# Le passage à `None` élargit la surface CSRF : un cookie part désormais sur
+# une requête déclenchée par un autre site. Deux garde-fous le tiennent :
+#   • l'interface n'envoie que du JSON, ce qu'un formulaire distant ne sait
+#     pas produire (il n'émet que urlencoded, multipart ou text/plain) ;
+#   • `_origine_autorisee` refuse tout changement d'état dont l'en-tête
+#     `Origin`/`Referer` désigne un autre site.
+COOKIE_SAMESITE_VALIDES = ("strict", "lax", "none")
+
+
+def samesite_effectif(tls: bool) -> str:
+    """Quelle valeur de `SameSite` convient à cette requête ?
+
+    La règle tient en deux lignes, et chacune se justifie :
+
+    • **HTTPS** → `None; Secure`. C'est la seule valeur transmise quand la
+      page s'affiche dans un cadre d'une autre origine, et sur du TLS elle ne
+      coûte rien : le cookie reste chiffré sur le réseau. Elle élargit la
+      surface CSRF, tenue par le JSON obligatoire et par `_origine_autorisee`.
+
+    • **HTTP** → `Strict`. `None` exige `Secure`, donc TLS : sur du clair, un
+      cadre ne peut de toute façon pas fonctionner, il n'y a donc rien à
+      perdre et tout à gagner à garder la valeur la plus fermée.
+
+    `KELI_COOKIE_SAMESITE` (strict | lax | none) force la main, pour un
+    déploiement dont le proxy ne dit pas son schéma.
+    """
+    force = (os.environ.get("KELI_COOKIE_SAMESITE") or "").strip().lower()
+    if force in COOKIE_SAMESITE_VALIDES:
+        return force
+    return "none" if tls else "strict"
+
+
+def cookie_session(valeur: str, max_age: int, tls: bool = False) -> str:
+    """Assemble un cookie de session, avec les attributs qu'exige le contexte.
+
+    Un seul endroit décide : le jour où l'on resserre la politique, elle vaut
+    pour la connexion ET pour la déconnexion, sans en oublier une.
+    """
+    voulu = samesite_effectif(tls)
+    morceaux = [f"keli_session={valeur}", "Path=/", "HttpOnly",
+                f"SameSite={voulu.capitalize()}"]
+    if voulu == "none":
+        morceaux.append("Secure")   # `None` sans `Secure` est rejeté
+    morceaux.append(f"Max-Age={max_age}")
+    return "; ".join(morceaux)
+
+
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
@@ -2447,6 +2518,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         path, qs = parsed.path, parse_qs(parsed.query)
+        # Garde-fou anti-CSRF (voir la note sur `cookie_session`) : un POST
+        # d'état dont l'Origin/Referer désigne un autre site est refusé.
+        # La connexion et le code d'un lien protégé n'ont pas encore de
+        # session à protéger, mais les refuser aussi ne coûte rien et évite
+        # qu'un site tiers ouvre une session au nom de l'agent.
+        if not self._origine_autorisee():
+            return self._json(403, {"erreur": "requête venue d'un autre site"})
         try:
             # Balayer la file maintenant, plutôt que d'attendre le tour du
             # travailleur. Réservé à l'administration : c'est une opération
@@ -2959,6 +3037,64 @@ class Handler(BaseHTTPRequestHandler):
                 return val
         return defaut
 
+    def _est_tls(self) -> bool:
+        """La requête est-elle arrivée au navigateur en HTTPS ?
+
+        Deux cas : le serveur sert lui-même en TLS, ou un proxy termine le TLS
+        et l'annonce (`X-Forwarded-Proto`). C'est ce que voit le navigateur qui
+        compte : c'est lui qui décidera d'accepter un cookie `Secure`.
+
+        Se fier à l'en-tête a un coût minuscule : un client HTTP en clair qui
+        mentirait recevrait un cookie `Secure`, que son navigateur refuserait
+        ensuite de renvoyer — il se casserait sa propre session, rien de plus.
+        """
+        proto = (self._entete("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        if proto == "https":
+            return True
+        # Repli : le navigateur sait, lui, s'il parle en HTTPS — et il est le
+        # seul à savoir comment *il* voit la connexion. L'interface l'annonce
+        # donc elle-même (`X-KELI-TLS`). Mentir n'avance à rien : on ne
+        # récolterait qu'un cookie `Secure` que son propre navigateur
+        # refuserait de renvoyer.
+        return (self._entete("X-KELI-TLS") or "").strip() == "1"
+
+    def _origine_autorisee(self) -> bool:
+        """Refuse un changement d'état venu d'un autre site.
+
+        Nécessaire dès lors que le cookie peut être `SameSite=None` (cadre
+        intégré) : naviguer depuis un site tiers suffirait sinon à faire agir
+        l'agent. On exige que `Origin` (ou, à défaut, `Referer`) désigne le
+        même hôte que `Host`. Une requête sans l'un ni l'autre vient d'un
+        client qui n'est pas un navigateur — le jeton y suffit comme preuve.
+
+        Les clients non-navigateur (curl, tests) n'envoient ni l'un ni
+        l'autre ; les refuser casserait l'API. On ne filtre donc que ce qui
+        s'annonce : si un en-tête d'origine est présent et contredit `Host`,
+        c'est un refus.
+        """
+        # Le nom par lequel le navigateur a joint le service : celui qu'il
+        # écrira dans `Origin`. Derrière un proxy qui réécrit `Host`, c'est
+        # `X-Forwarded-Host` qui porte la vérité — s'en tenir au seul `Host`
+        # ferait refuser TOUS les POST d'un déploiement pourtant légitime.
+        hotes = {(self._entete("Host") or "").strip().lower()}
+        for nom in ("X-Forwarded-Host",):
+            for h in (self._entete(nom) or "").split(","):
+                h = h.strip().lower()
+                if h:
+                    hotes.add(h)
+        hotes.discard("")
+        if not hotes:
+            return True
+        for nom in ("Origin", "Referer"):
+            valeur = (self._entete(nom) or "").strip()
+            if not valeur:
+                continue
+            brut = urlparse(valeur)
+            if not brut.netloc:
+                return False
+            return brut.netloc.lower() in hotes
+        return True
+
     def _token(self) -> str | None:
         """Jeton de session : cookie, ou en-tête Bearer pour l'API."""
         cookie = self.headers.get("Cookie") or ""
@@ -3032,8 +3168,7 @@ class Handler(BaseHTTPRequestHandler):
                       f"IP {self.client_address[0]}")
                 conn.commit()
             return self._json(401, {"erreur": str(exc)})
-        cookie = (f"keli_session={token}; Path=/; HttpOnly; SameSite=Strict; "
-                  f"Max-Age={auth.SESSION_TTL}")
+        cookie = cookie_session(token, auth.SESSION_TTL, tls=self._est_tls())
         # Le jeton ne circule que par le cookie HttpOnly : le corps de la
         # réponse n'en porte aucune trace, donc un script injecté ne peut pas
         # le lire. Les clients non-navigateur relisent le Set-Cookie.
@@ -3047,8 +3182,7 @@ class Handler(BaseHTTPRequestHandler):
             auth.logout(conn, self._token())
             conn.commit()
         return self._json(200, {"ok": True},
-                          extra={"Set-Cookie": "keli_session=; Path=/; HttpOnly; SameSite=Strict; "
-                                 "Max-Age=0"})
+                          extra={"Set-Cookie": cookie_session("", 0, tls=self._est_tls())})
 
     # ── WebDAV ───────────────────────────────────────────────
     def _dav_href(self, parts: list[str], is_dir: bool) -> str:

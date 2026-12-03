@@ -46,7 +46,8 @@ function afficherConnexion() {
     try {
       const r = await fetch('/api/auth/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json',
+                   'X-KELI-TLS': location.protocol === 'https:' ? '1' : '0' },
         credentials: 'same-origin',
         body: JSON.stringify({
           username: document.getElementById('cx-user').value.trim(),
@@ -56,6 +57,30 @@ function afficherConnexion() {
       const d = await r.json();
       if (!r.ok) throw new Error(d.erreur || 'Connexion refusée');
       msg.textContent = 'Bienvenue ' + (d.utilisateur.full_name || d.utilisateur.username);
+
+      // Le serveur a répondu 200 : la session existe côté serveur. Reste à
+      // savoir si le navigateur a bien GARDÉ le cookie de session. Certains
+      // contextes intégrés (cadre d'un autre site, réglage « bloquer les
+      // cookies tiers ») le jettent en silence : le rechargement renverrait
+      // alors l'écran de connexion, et l'agent croirait à un refus alors que
+      // son mot de passe était bon. On vérifie donc avant de recharger, et
+      // on le dit franchement si le cookie n'a pas pris.
+      let garde = false;
+      try {
+        const v = await fetch('/api/auth/moi', { credentials: 'same-origin' });
+        garde = v.ok;
+      } catch (e) { garde = false; }
+      if (!garde) {
+        msg.className = 'msg err';
+        msg.innerHTML =
+          'Le mot de passe est bon, mais ce navigateur <b>n\'a pas gardé la ' +
+          'session</b> : il bloque probablement les cookies de ce site — ' +
+          'fréquent quand la page est affichée dans le cadre d\'un autre site. ' +
+          'Ouvrez KELI dans son propre onglet, ou autorisez les cookies pour ' +
+          'ce domaine, puis réessayez.';
+        go.disabled = false;
+        return;
+      }
       // on recharge pour que chaque panneau reparte d'un état propre
       setTimeout(() => location.reload(), 350);
     } catch (e) {

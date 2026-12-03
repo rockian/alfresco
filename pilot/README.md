@@ -397,12 +397,59 @@ détectée.
 Mots de passe hachés en **scrypt** (`n=2¹⁴`, sel aléatoire, ~35 ms par calcul — assez lent
 pour rendre le dictionnaire coûteux, assez rapide pour une connexion). Sessions opaques de
 8 h (`KELI_SESSION_TTL`), stockées **hachées en base** : voler la base ne permet pas de
-rejouer une session. Le jeton circule dans un cookie **`HttpOnly` + `SameSite=Strict`** et
-n'apparaît **jamais** dans le corps d'une réponse — un script injecté ne peut pas le lire.
+rejouer une session. Le jeton circule dans un cookie **`HttpOnly`** et n'apparaît **jamais**
+dans le corps d'une réponse — un script injecté ne peut pas le lire.
 
 L'échec de connexion passe par une vérification factice quand le compte n'existe pas :
 mesuré à **28,1 ms** contre **27,9 ms** selon que le compte existe ou non, la page ne sert
 pas d'oracle d'énumération des comptes.
+
+#### La boucle de connexion, et pourquoi `Strict` n'était pas la bonne réponse
+
+Un défaut signalé en usage, et qui mérite d'être raconté parce qu'il ne se voit pas dans
+les tests serveur : **la connexion réussissait puis l'écran de connexion revenait**. Le
+journal était formel :
+
+```
+POST /api/auth/login   200   (audit : « connexion admin », IP 10.12.0.56)
+GET  /api/auth/moi     401   (aucune identité)
+```
+
+Le serveur acceptait le mot de passe et écrivait la session en base. La requête suivante
+arrivait anonyme. Ce n'était donc pas l'authentification : c'est le **navigateur qui
+n'envoyait pas le cookie**.
+
+Cause : un cookie `SameSite=Strict` (ni `Lax`, d'ailleurs) **n'est jamais transmis quand la
+page s'affiche dans un cadre d'une autre origine**. Un aperçu intégré, un kiosque embarqué,
+ou une GED tierce qui affiche KELI dans une de ses fenêtres tombent tous dans ce cas. Seul
+`SameSite=None; Secure` est transmis dans un cadre.
+
+Le défaut est maintenant réglé à deux niveaux, parce que l'un sans l'autre laisse un trou :
+
+| Contexte | Cookie posé | Pourquoi |
+|---|---|---|
+| HTTPS (détecté par `X-Forwarded-Proto` ou annoncé par l'interface) | `SameSite=None; Secure` | seul transmis dans un cadre |
+| HTTP en clair | `SameSite=Strict` | `None` exige `Secure` ; le cadre ne peut pas marcher de toute façon, donc rien à perdre |
+
+`KELI_COOKIE_SAMESITE` (`strict` \| `lax` \| `none`) force la main pour un proxy qui ne
+dirait pas son schéma.
+
+**Ce que `None` coûte, et ce qui le compense.** Un cookie `None` part sur une requête
+déclenchée par un autre site : la surface CSRF s'élargit. Deux garde-fous :
+l'interface n'envoie que du **JSON**, ce qu'un formulaire distant ne sait pas produire ;
+et `_origine_autorisee` refuse tout changement d'état dont `Origin`/`Referer` désigne un
+autre site (en tenant compte de `X-Forwarded-Host`, sans quoi un proxy qui réécrit `Host`
+ferait refuser tous les POST légitimes).
+
+Et si le navigateur **bloque les cookies tiers** — Safari et Firefox le font par défaut —
+aucun attribut ne peut sauver la session. Dans ce cas l'interface **le dit** au lieu de
+boucler :
+
+> *Le mot de passe est bon, mais ce navigateur n'a pas gardé la session : il bloque
+> probablement les cookies de ce site… Ouvrez KELI dans son propre onglet.*
+
+Une boucle de connexion qui ne s'explique pas est plus grave qu'un refus : l'agent croit
+s'être trompé de mot de passe et finit par le noter sur un papier.
 
 ```bash
 curl -c jar -X POST localhost:8080/api/auth/login \
