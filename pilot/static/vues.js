@@ -106,6 +106,7 @@ async function loadCourrier() {
   try {
     const d = await api('/api/courriels');
     loadAccuses();
+    loadAnnonces();
     const b = d.boite || {};
     if (b.active) {
       boite.className = 'etat-courrier actif';
@@ -246,3 +247,54 @@ sur('#eml-form', 'submit', async (ev) => {
   } catch (e) { msg.className = 'msg err'; msg.textContent = e.message; }
 });
 
+
+
+
+/* Pièces annoncées : la phrase probante passe en infobulle, faute de place. */
+async function loadAnnonces() {
+  const carte = $('#annonce-card');
+  if (!carte) return;
+  try {
+    const d = await api('/api/annonces?statut=toutes'), e = d.etat || {};
+    const ouverts = (d.annonces || []).filter((x) => /manquante|a_verifier/.test(x.statut));
+    carte.hidden = !ouverts.length && !e.confirmees && !e.ignorees;
+    if (carte.hidden) return;
+    // le message de confirmation ne doit pas être effacé par le
+    // rafraîchissement qu'il déclenche : l'agent doit lire sa conséquence
+    $('#annonce-msg').textContent = '';
+    $('#annonce-resume').innerHTML = [
+      e.manquantes ? `<b class="dang">${pluriel(e.manquantes, 'dossier')} incomplet(s)</b>` : '',
+      e.a_verifier ? `${e.a_verifier} à vérifier` : '',
+      e.confirmees ? `${e.confirmees} confirmé(s)` : '',
+      e.ignorees ? `${e.ignorees} fausse(s) alerte(s)` : '',
+    ].filter(Boolean).join(' · ') + '.';
+    $('#annonce-msg').textContent = '';
+    $('#annonce-liste').innerHTML = ouverts.length ? ouverts.map((x) => {
+      const sur = x.statut === 'manquante';
+      const quoi = (x.manquantes || []).map((m) => `<code>${esc(m)}</code>`).join(', ')
+        || 'aucun nom reçu ne correspond à une annonce';
+      return `<div class="ann-ligne ${sur ? 'sur' : 'doute'}">
+        <b title="${esc(x.source || '')}">${esc(x.sujet || '(sans objet)')}</b>
+        <div class="ann-regle">${esc(x.expediteur || '')}</div>
+        <div class="ann-corps">${sur ? `Annoncées ${x.annoncees} · reçues ${x.recues}. <b>Manque :</b> ` : 'À vérifier : '}${quoi}</div>
+        <div class="ann-actes"><button type="button" data-ann="${x.id}" data-d="confirmee">Confirmer</button>
+        <button type="button" class="ghost" data-ann="${x.id}" data-d="ignoree">Fausse alerte</button></div></div>`;
+    }).join('') : '<p class="hint">Rien à trancher.</p>';
+  } catch (e) { carte.hidden = false; $('#annonce-resume').textContent = e.message; }
+}
+
+$('#annonce-liste')?.addEventListener('click', async (ev) => {
+  const b = ev.target.closest('button[data-ann]');
+  if (!b) return;
+  const msg = $('#annonce-msg');
+  msg.className = 'msg';
+  msg.textContent = 'Enregistrement…';
+  try {
+    await api('/api/annonces/' + b.dataset.ann + '/trancher', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: b.dataset.d }),
+    });
+    await loadAnnonces();
+    msg.textContent = b.dataset.d === 'confirmee' ? 'Manque confirmé.' : 'Fausse alerte enregistrée.';
+  } catch (e) { msg.className = 'msg err'; msg.textContent = e.message; }
+});

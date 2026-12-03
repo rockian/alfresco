@@ -249,7 +249,7 @@ personnalisation promise, c'est la zone 3.
 
 ### 5.2 Ce que le prototype démontre (mesuré, pas promis)
 
-Résultats de `python3 pilot/test_pilot.py` — **304 vérifications, 304 réussies** — et de
+Résultats de `python3 pilot/test_pilot.py` — **336 vérifications, 336 réussies** — et de
 `python3 pilot/test_imap.py` — **21 vérifications** :
 
 | Propriété | Mesure |
@@ -261,8 +261,8 @@ Résultats de `python3 pilot/test_pilot.py` — **304 vérifications, 304 réuss
 | Recherche plein texte, p95 | **3,7 ms** |
 | Lecture de la couche texte d'un PDF de 40 pages | **17 ms** (83 589 caractères) |
 | Envoi d'un accusé de réception (relais local) | **25 ms** (médiane sur 5) |
-| Poids de l'interface **compressé** (liaison 3G) | **20,5 Ko à l'ouverture** (69 % de moins) |
-| Interface complète, tous écrans | **65 Ko** (24,5 Ko compressés) |
+| Poids de l'interface **compressé** (liaison 3G) | **20,6 Ko à l'ouverture** (69 % de moins) |
+| Interface complète, tous écrans | **66 Ko** (25,3 Ko compressés) |
 | Synchronisation initiale (5 documents) | 2,8 Ko |
 | Synchronisation suivante (rien de neuf) | **0,1 Ko** |
 | Vérification d'un mot de passe (scrypt) | **~35 ms** |
@@ -295,6 +295,16 @@ Fonctions couvertes par le prototype :
   l'écran, et chaque changement est tracé avec son effet (« 15→10 j, 2 pièces en retard
   après réglage »). Un tableau qui crie à tort n'est plus lu : le retard d'un jour vaut zéro
   point, et l'écran le dit ;
+- **pièces annoncées, jamais arrivées** : le corps du message est lu, les pièces qu'il
+  énumère sont comptées, et le compte est confronté à ce qui est joint. Le manque est nommé
+  (« le plan de financement ») et la phrase qui l'annonce est citée — l'agent juge sur pièce.
+  Trois niveaux, parce que la langue ne se laisse pas compter : **certain** quand le message
+  cite ses pièces jointes, **probable** sur une formule d'envoi, **douteux** quand les noms
+  reçus ne correspondent à aucune annonce (renommage) ou quand la mention est vague (« les
+  pièces habituelles »). Une énumération de destinataires n'allume rien. Le contrôle
+  **n'empêche jamais** un courriel d'entrer : un message refusé ne se contrôle plus, et
+  l'agent apprendrait à contourner l'outil. La fausse alerte se corrige d'un clic et se
+  compte — c'est la seule mesure de la qualité du contrôle ;
 - **file de reprise** des accusés : un relais tombé ne perd pas l'accusé. Reprise à délais
   croissants (5 min, 1 h, 6 h, 24 h), puis abandon consigné. Le réglage du relais débloque
   la file immédiatement — le cas de la mise en service, où rien n'est encore configuré ;
@@ -362,16 +372,17 @@ La crédibilité d'un cahier des charges tient à ce qu'il exclut :
   elle qui rend chaque proposition vérifiable. Un connecteur distant existe pour combler
   l'écart, mais l'activer envoie le texte des pièces à un tiers : il est coupé, et le rester
   est un choix par défaut, pas un oubli ;
-- pas de **contrôle des pièces annoncées mais jamais arrivées** : un courriel qui dit
-  « ci-joint la pièce n° 3 » et n'en porte que deux est détectable, mais il faut un
-  classifieur d'annonces qui tienne. Mieux vaut un contrôle absent qu'un contrôle qui crie
-  à tort — le second apprend à ignorer le premier.
+- le **contrôle des pièces annoncées** reconnaît des formes, il ne comprend pas le
+  français. « La demande, signée par le directeur, et l'avis » se découpe en deux au lieu
+  d'une ; il ne lit pas les pièces pour vérifier que leur contenu tient leur nom ; il ne
+  relance personne. C'est pourquoi il rend un **niveau de certitude** et jamais un simple
+  voyant — et pourquoi ses faux positifs se corrigent et se comptent.
 
 ### 5.4 Architecture cible
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
-│  Poste agent (téléphone ou PC) — 20,5 Ko gzip, hors ligne        │
+│  Poste agent (téléphone ou PC) — 20,6 Ko gzip, hors ligne        │
 │  Service worker, file d'attente locale, synchronisation delta     │
 └───────────────┬──────────────────────────────────────────────────┘
                 │ HTTPS léger, réponses comprimées, curseur

@@ -262,6 +262,16 @@
       <p class="msg" id="eml-msg" role="status"></p>
     </div>
 
+    <!-- ANNONCES : sous l'import, parce que c'est le seul moment où l'agent
+         peut encore réclamer la pièce. -->
+    <div class="card" id="annonce-card" hidden>
+      <h2>Pièces annoncées, jamais arrivées</h2>
+      <p class="hint">Ce que le message annonce, comparé à ce qu'il porte.</p>
+      <p class="hint" id="annonce-resume">Chargement…</p>
+      <div id="annonce-liste"></div>
+      <p class="msg" id="annonce-msg" role="status"></p>
+    </div>
+
     <div class="card" id="accuse-card" hidden>
       <h2>Accusés de réception</h2>
       <p class="hint">

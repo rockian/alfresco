@@ -69,7 +69,7 @@ Python 3.9+ et sa bibliothèque standard suffisent (SQLite FTS5 est compilé ave
 
 - démarrage à froid en **~65 ms**, **22,5 Mo** de mémoire résidente ;
 - recherche médiane **1,9 ms** sur 300 documents, p95 **3,0 ms** ;
-- **20,5 Ko compressés à l'ouverture** (connexion comprise), et 4 Ko de plus seulement si
+- **20,6 Ko compressés à l'ouverture** (connexion comprise), et 4,8 Ko de plus seulement si
   l'agent ouvre les échéances ou la boîte aux lettres — le serveur compresse, c'est ce
   chiffre que vit un agent sur une liaison 3G ;
 - synchronisation à vide : **0,1 Ko** transféré ;
@@ -1003,6 +1003,99 @@ pas encore de test sur l'ordre. Le banc en a maintenant.
 démonstration (0, 3, 12, 22, 41 j) tombaient tous hors de la fenêtre des cinq derniers
 jours. Une démo qui n'affiche que deux de ses trois états laisse croire que le troisième
 n'existe pas. Corrigé : 0, 3, 13, 22, 41.
+
+## Les pièces annoncées, jamais arrivées
+
+« Vous trouverez ci-joint la demande d'agrément, l'avis de la commission et le plan de
+financement. » Trois pièces annoncées, deux jointes. Personne ne s'en aperçoit : le dossier
+est enregistré, il avance, et l'instruction bloque deux semaines plus tard sur une pièce
+qu'il faudra redemander — en ayant entre-temps perdu le fil de qui l'avait promise.
+
+C'est le contrôle que le module d'échéances ne pouvait pas rendre : il mesure le temps passé,
+pas ce qui manque dès le premier jour.
+
+### Trois niveaux, et le refus de conclure
+
+Le contrôle lit le corps du message, compte ce qu'il annonce, compare à ce qu'il porte. Le
+résultat n'est jamais « il manque quelque chose » : il est l'un des trois.
+
+| Niveau | Quand | Ce qui est écrit |
+|---|---|---|
+| **certain** | le message cite les pièces jointes et énumère des pièces nommées | la pièce manquante est nommée, la phrase est citée |
+| **probable** | une formule d'envoi (« je vous adresse… ») énumère, sans mention des pièces jointes | le dossier est signalé, sans affirmer |
+| **douteux** | autant de pièces que d'annonces mais des noms qui ne se correspondent pas — ou une mention vague | « renommage probable », « rien à compter » |
+
+Un dossier **certain** apparaît comme *pièce manquante*. Un dossier **probable** ou
+**douteux** apparaît comme *à vérifier*. Un dossier où tout est là n'apparaît pas : une table
+qui contient tous les messages ne se lit plus, et une alerte permanente n'est plus une alerte.
+
+### Le piège : compter des personnes
+
+« Copie à Monsieur le directeur, chef de service et secrétaire général. » est une énumération
+parfaite — de destinataires, pas de pièces. Le contrôle ne se déclenche que sur une mention
+qui parle de pièces jointes ou un verbe d'envoi ; une énumération de fonctions ne l'allume
+pas. C'est le cas que le banc fige en premier, parce qu'un faux positif ici discrédite tout
+le reste.
+
+Même raison pour le renommage : un cabinet qui envoie `scan_001.pdf`, `scan_002.pdf`,
+`scan_003.pdf` pour trois pièces annoncées n'en a oublié aucune. Le contrôle compte trois
+annonces, trois pièces, et constate que **les noms ne se correspondent pas** — il dit
+« douteux », il ne dit pas « manque ». La comparaison porte sur les mots utiles des deux
+côtés (seuil 0,5) ; le nombre de pièces n'est qu'un filet de sécurité.
+
+### Le contrôle ne bloque jamais l'ingestion
+
+Un courriel refusé à l'entrée ne se contrôle plus, et l'agent qui voit son courrier bloqué
+apprend à contourner l'outil — par un autre canal, où plus rien n'est contrôlé. La pièce
+entre, le manque se signale **à côté**. La contrepartie est assumée : le contrôle avertit, il
+ne protège pas.
+
+Le signalement arrive au moment de l'import (l'agent peut encore réclamer la pièce), reste
+dans la file de l'onglet « Boîte aux lettres », et se tranche :
+
+- **Confirmer le manque** — le bureau d'ordre constate l'absence. C'est un fait administratif,
+  il fonde la relance.
+- **Fausse alerte** — la machine s'est trompée. C'est la seule mesure de la qualité du
+  contrôle, et le seul moyen de le corriger.
+
+Les deux décisions sont tracées au journal (`annonce_manquante`, `annonce_confirmee`,
+`annonce_infirmee`). Un contrôle dont on ne compte pas les erreurs ne s'améliore jamais.
+
+### Mesures
+
+| Opération | 2 000 annonces en base |
+|---|---|
+| `controler()` — un courriel à l'entrée | **1,2 ms** |
+| `etat()` — les compteurs de la carte | **0,1 ms** |
+| `liste_annonces(100)` — la file | **1,0 ms** |
+
+Le coût est négligeable devant l'ingestion elle-même (3,2 ms/document). Le contrôle lit le
+corps du message, jamais l'objet : un objet « pièces jointes » sans pièce est un piège
+courant, et un objet ne prouve rien.
+
+### Trois défauts corrigés en chemin
+
+**Le cas le plus grave était muet.** Un message qui annonce trois pièces et n'en porte
+**aucune** emprunte la branche « reçu, sans suite » — celle qui n'enregistre aucun document.
+Le contrôle n'y était pas branché : le dossier le plus incomplet était le seul à ne rien
+signaler. Trouvé en testant le chemin complet, pas la fonction.
+
+**Le verdict « douteux » était jeté.** Le renommage probable arrivait bien au module, mais
+la fonction d'enregistrement ne rangeait que les certitudes et les soupçons nommés : le doute
+disparaissait. Un contrôle qui ne rend que ses certitudes cache sa couverture.
+
+**« Annexe » était tenu pour un mot vide.** Une pièce peut s'appeler « l'annexe » — c'est même
+un nom courant. Le mot figurait dans la liste des mots de remplissage, si bien que
+« l'annexe » ne se rapprochait d'aucun fichier : la pièce jointe `annexe.pdf` était déclarée
+manquante. Trouvé par un contrôle du banc qui envoyait précisément une annexe.
+
+### Ce que le contrôle ne sait pas faire
+
+Il ne comprend pas le français : il reconnaît des formes. « La demande, signée par le
+directeur, et l'avis » se découpe en deux au lieu d'une — c'est la raison d'être des niveaux
+de certitude, pas un défaut à corriger par plus de règles. Il ne lit pas les pièces jointes
+pour vérifier qu'elles contiennent ce que leur nom promet. Et il ne relance personne : il
+signale, l'agent décide.
 
 ## Choix de conception, assumés
 

@@ -55,6 +55,10 @@ _spec_ech = importlib.util.spec_from_file_location(
     "keli_echeances", os.path.join(APP_DIR, "echeances.py"))
 keli_echeances = importlib.util.module_from_spec(_spec_ech)
 _spec_ech.loader.exec_module(keli_echeances)
+_spec_an = importlib.util.spec_from_file_location(
+    "keli_annonces", os.path.join(APP_DIR, "annonces.py"))
+keli_annonces = importlib.util.module_from_spec(_spec_an)
+_spec_an.loader.exec_module(keli_annonces)
 
 _spec_agent = importlib.util.spec_from_file_location(
     "keli_agent", os.path.join(APP_DIR, "agent.py"))
@@ -1764,6 +1768,186 @@ def _corps(port, db, tmp, proc):
                                  "ORDER BY id DESC LIMIT 1").fetchone()
         check("le réglage d'un délai est porté au journal",
               bool(ligne) and "courrier" in ligne["detail"])
+
+        print("\n=== LES ANNONCES, DE BOUT EN BOUT : LE COURRIEL ENTRE, LE MANQUE SE VOIT ===")
+        # Un vrai message MIME, comme celui qu'un ministère envoie : on ne
+        # teste pas une fonction, on teste le chemin complet.
+        import email.message as _em
+        m_ = _em.EmailMessage()
+        m_["From"] = "Direction des Agréments <agrements@transports.gouv.ga>"
+        m_["To"] = "contrats@ged.entreprise.ga"
+        m_["Subject"] = "Dossier d'agrément OGOOUE LOGISTIQUE"
+        m_["Message-ID"] = "<banc-annonce-1@transports.gouv.ga>"
+        m_.set_content("Vous trouverez ci-joint la demande d'agrément, l'avis "
+                       "de la commission technique et le plan de financement.")
+        for nom in ("demande_agrement.pdf", "avis_commission.pdf"):
+            m_.add_attachment(b"%PDF-1.4", maintype="application",
+                              subtype="pdf", filename=nom)
+        brut = bytes(m_)
+        st, body, _, _ = http(port, "/api/courriels", "POST", brut,
+                               {"Content-Type": "message/rfc822"},
+                               session=SESSIONS["marie"])
+        imp = json.loads(body)
+        check("le message annonce trois pièces et en apporte deux", st == 201
+              and len(imp.get("documents", [])) == 2, str(st))
+        man = imp.get("manque") or {}
+        check("l'import rend le manque tout de suite, pas dans un autre écran",
+              man.get("statut") == "manquante", str(man))
+        check("le manque nomme la pièce : le plan de financement",
+              "plan de financement" in (man.get("manquantes") or [""])[0],
+              str(man.get("manquantes")))
+
+        st, body, _, _ = http(port, "/api/annonces", session=SESSIONS["marie"])
+        file_ = json.loads(body)
+        check("la file des annonces répond et compte le dossier",
+              st == 200 and file_["etat"]["manquantes"] >= 1, str(file_.get("etat")))
+        dossiers = [a for a in file_["annonces"] if a["sujet"].startswith("Dossier d'agrément")]
+        check("le dossier incomplet est dans la file", len(dossiers) == 1,
+              str([a["sujet"] for a in file_["annonces"]]))
+        check("le dossier dit ce qui manque, en clair",
+              dossiers and "plan de financement" in (dossiers[0]["manquantes"] or [""])[0])
+        check("le dossier porte la phrase qui l'a fait signaler",
+              dossiers and bool(dossiers[0]["source"]))
+        check("le dossier dit ce qu'il attend",
+              dossiers and dossiers[0]["attente"])
+
+        # l'agent tranche : c'est le seul moyen de mesurer les faux positifs
+        aid = dossiers[0]["id"]
+        st, body, _, _ = http(port, f"/api/annonces/{aid}/trancher", "POST",
+                               json.dumps({"decision": "ignoree",
+                                           "note": "plan reçu par un autre canal"}).encode(),
+                               {"Content-Type": "application/json"},
+                               session=SESSIONS["marie"])
+        tr = json.loads(body)
+        check("l'agent marque une fausse alerte", st == 200 and tr["statut"] == "ignoree")
+        st, body, _, _ = http(port, f"/api/annonces", session=SESSIONS["marie"])
+        check("la fausse alerte quitte la file d'attente",
+              json.loads(body)["etat"]["ignorees"] >= 1)
+        with keli.connect(db) as conn:
+            ligne = conn.execute("SELECT action, detail FROM audit "
+                                 "WHERE action='annonce_infirmee' "
+                                 "ORDER BY id DESC LIMIT 1").fetchone()
+        check("la décision est portée au journal", bool(ligne)
+              and "faux positif" in ligne["detail"])
+
+        # une décision qui n'en est pas une est refusée
+        st, body, _, _ = http(port, f"/api/annonces/{aid}/trancher", "POST",
+                               json.dumps({"decision": "peut-être"}).encode(),
+                               {"Content-Type": "application/json"},
+                               session=SESSIONS["marie"])
+        check("une décision inventée est refusée", st == 400)
+        st, body, _, _ = http(port, f"/api/annonces/999999/trancher", "POST",
+                               json.dumps({"decision": "confirmee"}).encode(),
+                               {"Content-Type": "application/json"},
+                               session=SESSIONS["marie"])
+        check("trancher une annonce inexistante : 404", st == 404)
+        st, body, _, _ = http(port, f"/api/annonces/{aid}/trancher", "POST",
+                               json.dumps({"decision": "confirmee"}).encode(),
+                               {"Content-Type": "application/json"},
+                               session=SESSIONS["pierre"])
+        check("un lecteur ne tranche pas : 403", st == 403, str(st))
+
+        print("\n=== LES PIÈCES ANNONCÉES : CE QUI SE PROUVE, CE QUI SE SOUPÇONNE ===")
+        an = keli_annonces
+        # --- l'extraction : ce que le corps promet ---
+        r = an.controler(
+            "Vous trouverez ci-joint la demande d'agrément, l'avis de la "
+            "commission et le plan de financement.",
+            ["a.pdf", "b.pdf", "c.pdf"])
+        check("trois pièces annoncées et jointes : rien à signaler",
+              r["niveau"] == "aucune" or not r["manquantes"], r["niveau"])
+        # La règle qui distingue le certain du probable : une mention
+        # explicite des pièces jointes, ou une énumération qui suit les
+        # deux-points. Sans elle, on estime seulement — et on le dit.
+        r = an.controler("Vous trouverez ci-joint la note et l'annexe.",
+                         ["note.pdf", "annexe.pdf"])
+        check("« ci-joint » et une énumération : l'annonce est certaine, et complète",
+              r["niveau"] == "certain" and not r["manquantes"],
+              f"{r['niveau']} {r['manquantes']}")
+        # une pièce peut s'appeler « annexe » : ce mot ne doit pas être tenu
+        # pour du remplissage, sinon la pièce jointe ne se rapproche de rien.
+        r = an.controler("Vous trouverez ci-joint la note et l'annexe.",
+                         ["note.pdf"])
+        check("une pièce nommée « annexe » se rapproche de l'annexe.pdf",
+              r["manquantes"] == ["l'annexe"], str(r["manquantes"]))
+        r = an.controler("Je vous adresse la demande d'agrément et l'avis "
+                         "de la commission.", ["demande_agrement.pdf"])
+        check("sans mention des pièces jointes, l'annonce n'est que probable",
+              r["niveau"] == "probable", r["niveau"])
+        r = an.controler("Les pièces jointes suivantes :\n- la demande\n"
+                         "- l'avis\n- le plan", ["demande.pdf"])
+        check("une liste à puces sous « pièces jointes » compte ses éléments",
+              r["niveau"] == "certain" and len(r["manquantes"]) >= 2,
+              f"{r['niveau']} {r['manquantes']}")
+
+        # une liste de personnes n'est pas une liste de pièces : c'est LE
+        # piège de ce contrôle, et un faux positif ici le discrédite.
+        pers = an.controler(
+            "Copie à Monsieur le directeur, chef de service et secrétaire général.",
+            ["a.pdf"])
+        check("une énumération de personnes n'annonce aucune pièce",
+              pers["niveau"] in ("aucune", "douteux") and not pers["manquantes"],
+              f"{pers['niveau']} / {pers['manquantes']}")
+        vag = an.controler("Comme d'habitude, les pièces habituelles.", ["a.pdf"])
+        check("« les pièces habituelles » ne se compte pas : doute, pas quitus",
+              vag["niveau"] == "douteux", vag["niveau"])
+        check("le doute est motivé, pas silencieux",
+              "comptable" in (vag.get("motif") or ""), str(vag.get("motif")))
+        # et un message qui ne parle pas de pièces n'est pas « douteux » :
+        # le doute doit rester rare, sinon il ne veut plus rien dire
+        check("un message sans mention de pièce : aucune annonce, pas de doute",
+              an.controler("Bonjour, comment allez-vous ?", ["a.pdf"])["niveau"]
+              == "aucune")
+
+        # --- la confrontation : ce qui est arrivé ---
+        r = an.controler(
+            "Vous trouverez ci-joint la demande d'agrément, l'avis de la "
+            "commission et le plan de financement.",
+            ["demande_agrement.pdf", "avis_commission.pdf"])
+        check("deux joints pour trois annoncés : le manque est certain",
+              r["niveau"] == "certain" and len(r["manquantes"]) == 1,
+              f"{r['niveau']} {r['manquantes']}")
+        check("la pièce manquante est nommée, pas comptée",
+              "plan de financement" in (r["manquantes"] or [""])[0],
+              str(r["manquantes"]))
+        check("le libellé manquant cite la phrase qui l'annonce",
+              bool(r["annonce"].get("source")))
+
+        # aucune pièce du tout : c'est le cas le plus net
+        vide = an.controler("Vous trouverez ci-joint la note et l'annexe.", [])
+        check("annonce sans aucune pièce : toutes manquent",
+              vide["niveau"] == "certain" and len(vide["manquantes"]) == 2,
+              str(vide["manquantes"]))
+        check("quand rien n'est joint, le manque est dit nettement",
+              vide["niveau"] == "certain" and all(vide["manquantes"]))
+
+        # renommage : ne pas crier au loup
+        ren = an.controler(
+            "Vous trouverez ci-joint la demande d'agrément, l'avis de la "
+            "commission et le plan de financement.",
+            ["scan_001.pdf", "scan_002.pdf", "scan_003.pdf"])
+        check("autant de pièces que d'annonces aux noms différents : soupçon, pas manque",
+              ren["niveau"] == "douteux" and not ren["manquantes"],
+              f"{ren['niveau']} {ren['manquantes']}")
+        check("le renommage probable est expliqué",
+              "renomm" in (ren.get("motif") or "").lower(), ren.get("motif"))
+
+        # une seule pièce jointe pour trois annoncées : le soupçon ne suffit pas
+        # à en déduire deux manquantes
+        part = an.controler(
+            "Vous trouverez ci-joint la demande d'agrément, l'avis de la "
+            "commission et le plan de financement.",
+            ["demande_agrement.pdf"])
+        check("une seule pièce pour trois annonces : manque établi",
+              part["niveau"] in ("certain", "probable") and len(part["manquantes"]) >= 1,
+              f"{part['niveau']} {part['manquantes']}")
+
+        # --- la politique de rangement ---
+        with keli.connect(db) as conn:
+            rien = keli_annonces.etat(conn)
+        check("l'état des annonces se compte par statut",
+              set(rien) >= {"manquantes", "a_verifier", "confirmees", "ignorees"},
+              str(sorted(rien)))
 
         print("\n=== LE GREFFIER : PROPOSER, NE PAS DÉCIDER ===")
         # On vérifie le module sur des textes réalistes : ce sont les cas que

@@ -47,6 +47,7 @@ ROUTES = [
     ("POST", "/api/records/1/propositions"),
     # les échéances : lire le contrôle, et régler les délais (admin seul)
     ("GET", "/api/echeances"), ("GET", "/api/a-traiter"),
+    ("GET", "/api/annonces"), ("POST", "/api/annonces/1/trancher"),
     ("POST", "/api/echeances/delais"),
     ("DELETE", "/api/records/1"),
     ("PROPFIND", "/dav/"), ("PUT", "/dav/Courrier%20Arriv%C3%A9e/x.txt"),

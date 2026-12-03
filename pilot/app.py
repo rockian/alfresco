@@ -44,6 +44,7 @@ import smtp_out
 import webdav
 import qrdecode
 import agent
+import annonces
 import auth
 import echeances
 import llm
@@ -169,6 +170,31 @@ CREATE TABLE IF NOT EXISTS courriel_documents (
     PRIMARY KEY (message_id, record_id)
 );
 CREATE INDEX IF NOT EXISTS idx_courriel_docs_record ON courriel_documents(record_id);
+
+-- Les pièces annoncées dans le corps d'un message et non retrouvées dans ses
+-- pièces jointes. On garde AUSSI les cas « douteux » : l'agent qui cherchera
+-- plus tard pourquoi un dossier est incomplet doit pouvoir retrouver ce que
+-- la machine avait remarqué sans oser l'affirmer.
+CREATE TABLE IF NOT EXISTS pieces_annoncees (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id  TEXT NOT NULL,
+    record_id   INTEGER,
+    annoncees   INTEGER NOT NULL DEFAULT 0,
+    recues      INTEGER NOT NULL DEFAULT 0,
+    -- « manquante » (annonce certaine, pièce absente) · « a_verifier »
+    -- (annonce probable ou renommage probable) · « confirmee » (l'agent a
+    -- constaté l'absence) · « ignoree » (l'agent a dit que tout était là)
+    statut      TEXT NOT NULL DEFAULT 'manquante',
+    niveau      TEXT NOT NULL,
+    manquantes  TEXT NOT NULL DEFAULT '[]',
+    source      TEXT,
+    regle       TEXT,
+    constate_le TEXT NOT NULL,
+    traite_le   TEXT,
+    traite_par  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_annoncees_statut ON pieces_annoncees(statut);
+CREATE INDEX IF NOT EXISTS idx_annoncees_record ON pieces_annoncees(record_id);
 
 -- Liens permanents : le jeton n'est stocké que haché. Un lien déjà distribué
 -- reste valide après sauvegarde/restauration, mais un vol de la base ne
@@ -1096,12 +1122,19 @@ def deposer_courriel(conn: sqlite3.Connection, message: dict,
         audit(conn, None, "courriel_ignore", "boite-arrivee",
               f"{expediteur} — {sujet[:80]} : {motif[:120]}")
         conn.commit()
+        # Un message qui ANNONCE des pièces et n'en porte aucune est le cas
+        # le plus net du contrôle — et c'est justement celui auquel la
+        # branche « reçu, sans suite » s'applique. Le traiter ici n'est pas
+        # une duplication : c'est le seul endroit où on sait qu'il n'y a
+        # rien à ouvrir.
+        controle = annonces.controler(message.get("corps") or "", [], refus)
+        manque = enregistrer_annonce(conn, identifiant, [], controle)
         # « reçu, sans suite » se dit aussi : l'expéditeur doit savoir que
         # son message est arrivé et qu'il n'y avait rien à enregistrer.
         # Aucune référence à donner, mais l'information évite un appel.
         accuse = envoyer_accuse(conn, message, identifiant, [])
         return {"documents": [], "ignore": True, "motif": motif,
-                "deja_vu": False, "accuse": accuse}
+                "deja_vu": False, "accuse": accuse, "manque": manque}
 
     crees = []
     for piece in retenues:
@@ -1136,6 +1169,14 @@ def deposer_courriel(conn: sqlite3.Connection, message: dict,
         audit(conn, crees[0]["id"] if crees else None, "courriel_piece_refusee",
               "boite-arrivee", " ; ".join(refus)[:160])
 
+    # Ce qui était annoncé et qui n'est pas là. Le contrôle ne bloque RIEN :
+    # un courrier incomplet reste un courrier, et refuser l'enregistrement
+    # pour une pièce manquante obligerait l'agent à contourner le logiciel —
+    # il déposerait le fichier à la main, et le manque deviendrait invisible.
+    controle = annonces.controler(message.get("corps") or "",
+                                  [p["filename"] for p in retenues], refus)
+    manque = enregistrer_annonce(conn, identifiant, crees, controle)
+
     conn.execute(
         "INSERT INTO courriels(message_id, recu_le, expediteur, sujet, documents, "
         "ignore, motif) VALUES (?,?,?,?,?,?,?)",
@@ -1149,7 +1190,113 @@ def deposer_courriel(conn: sqlite3.Connection, message: dict,
     accuse = envoyer_accuse(conn, message, identifiant,
                             [d["reference"] for d in crees if d.get("reference")])
     return {"documents": crees, "ignore": False, "motif": " ; ".join(refus),
-            "deja_vu": False, "accuse": accuse}
+            "deja_vu": False, "accuse": accuse, "manque": manque}
+
+
+# ─────────────────────────────────────────── pièces annoncées
+
+def enregistrer_annonce(conn: sqlite3.Connection, message_id: str,
+                        crees: list[dict], controle: dict) -> dict:
+    """Range le résultat du contrôle, s'il y a quelque chose à ranger.
+
+    On n'écrit RIEN quand tout est là, ou quand le message ne parle pas de
+    pièces. Une table qui contient tous les messages ne se lit plus : elle ne
+    garde que les dossiers qui demandent un regard.
+    """
+    if not controle or controle.get("niveau") in (None, "aucune"):
+        return {"statut": "rien", "manquantes": []}
+    manquantes = controle.get("manquantes") or []
+    niveau = controle.get("niveau")
+    # Trois cas, et un seul point d'écriture :
+    #   certain + des manquantes → « manquante » : on l'affirme ;
+    #   probable + des manquantes → « a_verifier » : on le soupçonne ;
+    #   douteux                   → « a_verifier » : on n'a pas pu conclure.
+    # Le doute n'est pas « rien » : un contrôle qui ne rend que ses certitudes
+    # ne dit pas sa couverture, et on finit par croire qu'il voit tout.
+    if niveau == "douteux":
+        if not controle.get("recues"):
+            return {"statut": "rien", "manquantes": []}
+        statut = "a_verifier"
+    elif manquantes:
+        statut = "manquante" if niveau == "certain" else "a_verifier"
+    else:
+        return {"statut": "complet", "manquantes": []}
+
+    rid = crees[0]["id"] if crees else None
+    ann = controle.get("annonce") or {}
+    conn.execute(
+        """INSERT INTO pieces_annoncees(message_id, record_id, annoncees, recues,
+                                        statut, niveau, manquantes, source, regle,
+                                        constate_le)
+           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (message_id, rid, controle.get("annoncees") or 0,
+         controle.get("recues") or 0, statut, niveau,
+         json.dumps(manquantes, ensure_ascii=False),
+         (ann.get("source") or "")[:400],
+         ((ann.get("regle") or controle.get("motif")) or "")[:200], now_iso()))
+    if manquantes:
+        detail = (f"{len(manquantes)} pièce(s) annoncée(s) non reçue(s) : "
+                  + ", ".join(manquantes)[:160])
+        audit(conn, rid, "annonce_manquante", "boite-arrivee", detail)
+    conn.commit()
+    return {"statut": statut, "manquantes": manquantes,
+            "annoncees": controle.get("annoncees"),
+            "recues": controle.get("recues"), "motif": controle.get("motif", "")}
+
+
+def liste_annonces(conn: sqlite3.Connection, statut: str | None = None,
+                   limite: int = 50) -> list[dict]:
+    """Les dossiers incomplets, du plus récent au plus ancien."""
+    where, args = "", []
+    if statut:
+        where = "WHERE a.statut=?"
+        args.append(statut)
+    rows = conn.execute(
+        f"""SELECT a.*, c.sujet, c.expediteur
+              FROM pieces_annoncees a
+              LEFT JOIN courriels c ON c.message_id = a.message_id
+              {where}
+             ORDER BY a.constate_le DESC LIMIT ?""", args + [limite]).fetchall()
+    sortie = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["manquantes"] = json.loads(d.get("manquantes") or "[]")
+        except ValueError:
+            d["manquantes"] = []
+        sortie.append(d)
+    return sortie
+
+
+def traiter_annonce(conn: sqlite3.Connection, annonce_id: int, decision: str,
+                    acteur: str, note: str = "") -> dict:
+    """L'agent tranche : la pièce manque vraiment, ou elle était là.
+
+    Deux décisions seulement, et toutes deux laissent une trace. « confirmee »
+    veut dire que le bureau d'ordre a constaté l'absence — c'est un fait
+    administratif, il se dit à l'expéditeur si on le relance. « ignoree » veut
+    dire que la machine s'est trompée : c'est précieux, parce que c'est la
+    seule mesure de la qualité du contrôle, et le seul moyen de le corriger.
+    """
+    if decision not in ("confirmee", "ignoree"):
+        raise ValueError("décision invalide : confirmee ou ignoree")
+    row = conn.execute("SELECT * FROM pieces_annoncees WHERE id=?",
+                       (annonce_id,)).fetchone()
+    if not row:
+        raise KeyError(f"annonce {annonce_id} introuvable")
+    conn.execute(
+        "UPDATE pieces_annoncees SET statut=?, traite_le=?, traite_par=? WHERE id=?",
+        (decision, now_iso(), acteur, annonce_id))
+    manquantes = json.loads(row["manquantes"] or "[]")
+    audit(conn, row["record_id"],
+          "annonce_" + ("confirmee" if decision == "confirmee" else "infirmee"),
+          acteur,
+          (f"manque confirmé : {', '.join(manquantes)[:140]}" if decision == "confirmee"
+           else f"faux positif du contrôle : {', '.join(manquantes)[:140]}")
+          + (f" — {note[:80]}" if note else ""))
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM pieces_annoncees WHERE id=?",
+                             (annonce_id,)).fetchone())
 
 
 # ─────────────────────────────────────────── accusé de réception
@@ -1735,6 +1882,42 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 with connect(self.db_path) as conn:
                     return self._json(200, {"types": liste_types(conn)})
+            if path == "/api/annonces":
+                # Les dossiers dont une pièce annoncée n'est pas arrivée.
+                # Lecture ouverte à tout compte qui peut rechercher : ce n'est
+                # pas une donnée sensible, c'est un état de dossier — et un
+                # manque que seul l'administrateur voit n'est jamais comblé.
+                if self._require("rechercher") is None:
+                    return
+                statut = (qs.get("statut") or ["manquante"])[0]
+                if statut not in ("manquante", "a_verifier", "confirmee",
+                                  "ignoree", "toutes"):
+                    return self._err(400, "statut inconnu")
+                with connect(self.db_path) as conn:
+                    avec_droit = [c for c, r in auth.CLASS_RANK.items()
+                                  if r <= auth.CLASS_RANK[auth.max_classification(
+                                      self._current_user())]]
+                    marks = ",".join("?" for _ in avec_droit)
+                    # le cloisonnement s'applique ici comme ailleurs : un
+                    # dossier confidentiel ne se signale pas à un lecteur
+                    lignes = []
+                    for a in liste_annonces(conn, None if statut == "toutes" else statut,
+                                            limite=100):
+                        rec = None
+                        if a["record_id"]:
+                            rec = conn.execute(
+                                "SELECT classification FROM records WHERE id=?",
+                                (a["record_id"],)).fetchone()
+                        if rec and rec["classification"] not in avec_droit:
+                            continue
+                        a["attente"] = "la pièce annoncée manque" if a["statut"] == "manquante" \
+                            else "à vérifier par l'agent"
+                        lignes.append(a)
+                    return self._json(200, {
+                        "annonces": lignes,
+                        "etat": annonces.etat(conn),
+                        "statut": statut,
+                    })
             if path == "/api/courriels":
                 if self._require("rechercher") is None:
                     return
@@ -2290,6 +2473,23 @@ class Handler(BaseHTTPRequestHandler):
                         "SELECT * FROM types_document WHERE code=?",
                         (m.group(1),)).fetchone())
                 return self._json(200, type_maj)
+            m = re.fullmatch(r"/api/annonces/(\d+)/trancher", path)
+            if m:
+                # Trancher est un acte de bureau d'ordre : constater qu'une
+                # pièce manque engage la réponse qu'on fera à l'expéditeur.
+                user = self._require("deposer")
+                if user is None:
+                    return
+                p = self._json_body()
+                decision = (p.get("decision") or "").strip()
+                with connect(self.db_path) as conn:
+                    row = conn.execute("SELECT * FROM pieces_annoncees WHERE id=?",
+                                       (int(m.group(1)),)).fetchone()
+                    if not row:
+                        return self._err(404, "annonce introuvable")
+                    return self._json(200, traiter_annonce(
+                        conn, int(m.group(1)), decision, user["username"],
+                        (p.get("note") or "").strip()))
             if path == "/api/courriels":
                 user = self._require("deposer")
                 if user is None:
@@ -2315,6 +2515,11 @@ class Handler(BaseHTTPRequestHandler):
                     # l'accusé est un résultat à part entière : l'agent doit
                     # voir tout de suite s'il est parti, et pourquoi sinon
                     "accuse": bilan.get("accuse"),
+                    # et ce qui était annoncé sans être joint : c'est au
+                    # moment de l'import que l'agent peut encore réclamer la
+                    # pièce à l'expéditeur. Le lui cacher pour le montrer
+                    # dans un autre écran, c'est le lui montrer trop tard.
+                    "manque": bilan.get("manque"),
                 })
             if path == "/api/records":
                 user = self._require("deposer")

@@ -252,3 +252,11 @@ footer{text-align:center;color:var(--muted);font-size:11.5px;padding:18px 12px 2
   border:1px solid var(--line);color:#cfe3d6;border-radius:6px;
   padding:4px 10px;font:inherit;font-size:11.5px;cursor:pointer}
 #ech-delais-enreg:hover{border-color:var(--acc);color:#fff}
+
+.ann-ligne{padding:7px 9px;border-radius:6px;background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--line);margin-bottom:6px;font-size:12px}
+.ann-ligne.sur{border-left-color:var(--dang)}
+.ann-ligne.doute{border-left-color:var(--acc2)}
+.ann-regle{font-size:10.5px;color:var(--muted);font-weight:400}
+.ann-corps{margin:4px 0}
+.ann-actes{text-align:right}
+.ann-actes button{font-size:11px;padding:2px 8px;font-weight:400}
